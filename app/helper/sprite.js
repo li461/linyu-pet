@@ -58,6 +58,8 @@ class PetSprite {
     this.assetRoot = pet.assetRoot || pet.id;
     this.assetBase = BASE + '/thumb/' + encodeURIComponent(this.assetRoot) + '/';
     this.front = 0; // 0 = A, 1 = B
+    // 当前**前台视频里真正加载着**的动画名：switchTo 的同名快路径靠它判断「要不要重新解一次码」
+    this.frontAnim = '';
     this.pending = null;
     this.gen = 0;
     this.anim = this.animations.idle[0] ?? '';
@@ -86,7 +88,15 @@ class PetSprite {
     this.moveRef = null;
     this.moveToken = 0;
     this.pendingMove = null;
-    this.customPos = null; // 拖拽后的会话内位置（{rx, ry} 比例）；restart 回角落
+    this.customPos = null; // 拖拽后的会话内位置（{rx, ry} 比例）；没有记录时回配置角落
+    // 上次运行的落点（state.json 持久化 → 主进程 → URL query）：直接当成本次会话的初始位置，
+    // 于是重开不再跳回角落。比例与分辨率无关，但显示器布局可能已经变了 → 夹回可见区，
+    // 否则宠物会停在一块已经不存在的屏上（表现为"启动后看不见"）。
+    if (RESTORE_POS && AREAS.length) {
+      const p = S.clampPointToRegion(AREAS, RESTORE_POS.rx * VIEW.w, RESTORE_POS.ry * VIEW.h);
+      this.customPos = { rx: p.x / VIEW.w, ry: p.y / VIEW.h };
+    }
+    this.posSaveTimer = null; // 落点存盘的防抖句柄（静置 1.2s 后写一次）
     // 右键菜单（统一自绘组件，两端共用同一份：树+渲染均来自 shared-core）
     this.menuOpen = false; // 菜单开启期间强制整窗可交互（悬停菜单不触发穿透翻转）
     this.menuClose = null; // 当前菜单的 close()（打开时挂载，关闭后置空）
@@ -138,6 +148,10 @@ class PetSprite {
       v.playsInline = true;
       v.autoplay = true;
       v.title = this.pet.name;
+      // 逐宠物的 CSS 滤镜（配置 pet.filter，如 "hue-rotate(200deg)"）：
+      // 多宠物共用同一套动画素材时，用它把第二只做出可辨认的配色差异。
+      // 滤镜作用在 <video> 上不影响透明通道，边缘不会出底色。
+      if (this.pet.filter) v.style.filter = String(this.pet.filter);
     }
     this.hit = document.createElement('div');
     this.hit.className = 'pet-hit';
@@ -217,6 +231,7 @@ class PetSprite {
 
   dispose() {
     this.ac.abort();
+    if (this.posSaveTimer !== null) window.clearTimeout(this.posSaveTimer);
     if (this.bubbleTimer !== null) window.clearTimeout(this.bubbleTimer);
     if (this.whisperTimer !== null) window.clearTimeout(this.whisperTimer);
     if (this.workTimer !== null) window.clearTimeout(this.workTimer);
@@ -290,6 +305,29 @@ class PetSprite {
     this.sendBounds(x, y);
   }
 
+  /**
+   * 落点存盘（跨启动记忆）：**防抖 1.2 秒**——每次位置变化就重排定时器，只有宠物真的静下来
+   * 才写一次。拖拽/飞行/漫游期间定时器一直被重排，所以这三态天然不会被记录（记了也是半路的
+   * 中间位置）。写的是宠物**中心**占桌面外接矩形的比例，与分辨率/缩放无关。
+   * 主进程落 state.json 的 positions[petId]，下次启动经 URL query 还原。
+   */
+  schedulePosSave() {
+    if (!window.petBridge || !window.petBridge.savePosition) return;
+    if (this.posSaveTimer !== null) window.clearTimeout(this.posSaveTimer);
+    this.posSaveTimer = window.setTimeout(() => {
+      this.posSaveTimer = null;
+      // 还在动：继续等（下一次 sendBounds 反正也会重排，这里只是兜底）
+      if (this.dragState.active || this.throwRef !== null || this.moveRef !== null) {
+        this.schedulePosSave();
+        return;
+      }
+      const rx = (this.pos.x + this.halfW) / VIEW.w;
+      const ry = (this.pos.y + this.halfH) / VIEW.h;
+      if (!Number.isFinite(rx) || !Number.isFinite(ry)) return;
+      window.petBridge.savePosition(this.pet.id, rx, ry);
+    }, 1200);
+  }
+
   /** 抛掷空间（逐屏 AABB）。AREAS/PANELS 变化时由 relayout() 置空重建——飞行中每帧重算太浪费 */
   throwSpaceOf() {
     if (!this.space || this.space.areas !== AREAS || this.space.panels !== PANELS) {
@@ -338,6 +376,36 @@ class PetSprite {
       }
       return;
     }
+    // 【同名快路径】目标动画就是前台视频里已经加载着的那一个 → 不重设 src、不 load()，只回卷重播。
+    //
+    // 为什么必须这么做：`el.src = ...; el.load()` 会让 Chromium **丢掉当前解复用器与解码器、
+    // 从头再解一次码**。待机动画只有一段（「待机呼吸休闲」，10 秒），播完 ended → playIdle →
+    // 又选中同一段 → 又 load() → 于是每 10 秒重建一次解码器：日志里那条
+    // `ffmpeg_common.cc(970) Unsupported pixel format: -1`（VP9+alpha 在软解下解复用器的告警）
+    // 就是它刷出来的，内存与 CPU 也跟着一起抖。回卷 currentTime 走的是同一份已解码数据，
+    // 一秒一条日志变零条。
+    if (!this.pending && this.frontAnim === next) {
+      const frontEl = this.front === 0 ? this.videoA : this.videoB;
+      if (frontEl && !frontEl.error && frontEl.readyState >= 2) {
+        this.anim = next;
+        this.once = nextOnce;
+        frontEl.loop = !nextOnce;
+        // 一次性动画靠 ended 收尾，重播时必须重新挂上（上一轮可能已被置空）
+        frontEl.onended = nextOnce ? () => this.handleEnded() : null;
+        try {
+          frontEl.currentTime = 0;
+        } catch {
+          /* 极少数尾部帧上 seek 会抛，忽略即可：接着放也算完成一次重播 */
+        }
+        frontEl.play().catch(() => {});
+        if (this.pendingSquash) {
+          this.pendingSquash = false;
+          this.startSquash(frontEl);
+        }
+        if (this.pendingMove) this.startMoveDrive(frontEl);
+        return;
+      }
+    }
     const gen = ++this.gen;
     this.pending = { anim: next, once: nextOnce, gen };
     const target = this.front === 0 ? this.videoB : this.videoA;
@@ -376,6 +444,7 @@ class PetSprite {
         old.pause();
       }
       this.front = this.front === 0 ? 1 : 0;
+      this.frontAnim = next;
       this.pending = null;
       el.style.transform = this.facing === 'right' ? 'scaleX(-1)' : '';
       el.play().catch(() => {});
@@ -556,6 +625,7 @@ class PetSprite {
       } else {
         this.moveRef = null;
         this.customPos = { rx: targetRatio, ry: startYRatio };
+        this.schedulePosSave(); // 走完一段路 = 新的常驻落点（防抖会等漫游真正结束才写）
       }
     };
     this.moveRef = requestAnimationFrame(step);
@@ -690,12 +760,15 @@ class PetSprite {
       if (res.bounced && grounded && !prevGrounded) {
         const frontEl = this.front === 0 ? this.videoA : this.videoB;
         this.startSquash(frontEl, S.landingSquash(fallingVy));
+        // 落地音：按冲击速度给强度（轻放几乎听不见，砸下来才有声）
+        if (window.Sfx) window.Sfx.play('land', 0.35 + Math.min(0.65, Math.abs(fallingVy) / 2400));
       }
       prevGrounded = grounded;
       if (res.atRest) {
         this.throwRef = null;
         this.throwState = null;
         this.customPos = { rx: (this.pos.x + this.halfW) / VIEW.w, ry: (this.pos.y + this.halfH) / VIEW.h };
+        this.schedulePosSave(); // 落定 = 该记的位置（拖拽/抛掷的中间态不记）
         window.__yangbiaoDebug.lastDragRelease = { x: this.pos.x, y: this.pos.y };
         return;
       }
@@ -907,6 +980,7 @@ class PetSprite {
         // customPos 语义 = 宠物**中心**比例（position() 用 rx*W - halfW 还原左上角；
         // startThrow 落定也按同一公式存），松手无边界夹取
         this.customPos = { rx: (px + this.halfW) / VIEW.w, ry: (py + this.halfH) / VIEW.h };
+        this.schedulePosSave(); // 松手落点存盘：下次启动直接回到这里
         this.position();
         // 释放后的最终窗口位置（position() 换算后，松手无夹取），冒烟断言"释放不位移"用
         window.__yangbiaoDebug.lastDragRelease = { x: this.pos.x, y: this.pos.y };
@@ -986,6 +1060,7 @@ class PetSprite {
     this.stopThrow(); // 点击飞行中的宠物 = 收手停住（再播点击回应）
     this.stopMove();
     if (!this.animations.clicks.length) return;
+    if (window.Sfx) window.Sfx.play('click'); // 点击回应音（配置 sound.click 可单独关）
     this.pendingSquash = true; // 等新点击动画切到前台后 Q 弹（压新首帧，与浏览器一致）
     this.playOnce(S.pick(this.animations.clicks));
   }
@@ -1178,6 +1253,14 @@ class PetSprite {
     this.stopThrow();
     this.stopMove();
     this.customPos = null;
+    // 连持久化的落点一起清掉，否则重启又回到刚才那个位置（"回到初始位置"变成假动作）
+    if (window.petBridge && window.petBridge.savePosition) {
+      if (this.posSaveTimer !== null) {
+        window.clearTimeout(this.posSaveTimer);
+        this.posSaveTimer = null;
+      }
+      window.petBridge.savePosition(this.pet.id, null, null);
+    }
     this.position();
   }
 

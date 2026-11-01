@@ -52,4 +52,9 @@ contextBridge.exposeInMainWorld('petBridge', {
   onDisplays(cb) {
     ipcRenderer.on('pet:displays', (e, geo) => cb(geo));
   },
+  // 落点持久化：渲染端在宠物静下来之后上报一次（比例坐标）→ 主进程写 state.json，
+  // 下次启动经 URL query 还原。rx/ry 传 null = 清除（「回到初始位置」）。
+  savePosition(petId, rx, ry) {
+    ipcRenderer.send('pet:save-pos', { petId, rx, ry });
+  },
 });

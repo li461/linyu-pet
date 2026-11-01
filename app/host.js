@@ -49,6 +49,36 @@ const MIME = {
 };
 
 /**
+ * 单只宠物的规范化：老的单个 `pet` 对象与新的 `pets[]` 数组元素走同一条路。
+ * 只补默认值、不改语义——配置文件写什么就是什么。
+ * @param {object} cfg 配置里的一只宠物
+ * @param {number} index 在列表中的下标（用来生成 id/名字兜底）
+ * @returns {object} 渲染端认的成品 pets[] 元素
+ */
+function normalizePet(cfg, index) {
+  const c = cfg && typeof cfg === 'object' ? cfg : {};
+  return {
+    id: String(c.id || (index === 0 ? 'yangbiao' : `yangbiao-${index + 1}`)),
+    name: String(c.name || (index === 0 ? '阳飙' : `阳飙${index + 1}号`)),
+    size: Number(c.size) > 0 ? Number(c.size) : 420,
+    // 独立包没有余额/工作状态数据源：这两个开关恒为 false，避免菜单里出现点不开的项
+    balanceEnabled: false,
+    whisperEnabled: c.whisperEnabled !== false,
+    workStatusEnabled: false,
+    fixedEnabled: c.fixedEnabled === true,
+    // 'desktop' = 只住在桌面；独立包没有网页端，但保留字段以兼容原配置的写法
+    display: typeof c.display === 'string' ? c.display : 'desktop',
+    position:
+      c.position && typeof c.position === 'object'
+        ? c.position
+        : { corner: 'bottom-right', marginX: 24, marginY: 100 },
+    // 逐宠物 CSS 滤镜（例如 "hue-rotate(200deg) saturate(1.2)"）。多只共用同一套动画素材时，
+    // 用它做出可辨认的配色差异——真正换一只长相不同的角色需要另做一套动画视频。
+    filter: typeof c.filter === 'string' ? c.filter : '',
+  };
+}
+
+/**
  * 起一个只监听回环地址的静态 + 状态服务。
  *
  * @param {object} options
@@ -176,29 +206,23 @@ class PetHost {
     if (!Array.isArray(animations.categories)) animations.categories = [];
     animations.events = animations.events && typeof animations.events === 'object' ? animations.events : {};
 
-    const pet = {
-      id: String(petCfg.id || 'yangbiao'),
-      name: String(petCfg.name || '阳飙'),
-      size: Number(petCfg.size) > 0 ? Number(petCfg.size) : 420,
-      // 独立包没有余额/工作状态数据源：这两个开关恒为 false，避免菜单里出现点不开的项
-      balanceEnabled: false,
-      whisperEnabled: petCfg.whisperEnabled !== false,
-      workStatusEnabled: false,
-      fixedEnabled: petCfg.fixedEnabled === true,
-      display: 'desktop',
-      position:
-        petCfg.position && typeof petCfg.position === 'object'
-          ? petCfg.position
-          : { corner: 'bottom-right', marginX: 24, marginY: 100 },
-    };
+    // 多宠物：配置可以写 `pets: [ {...}, {...} ]`（每只一套外观/尺寸/角落/滤镜）；
+    // 老配置只有单个 `pet` 对象，等价于只有一只的列表。两种写法都认，谁在 `pets` 里谁生效。
+    const petList =
+      Array.isArray(cfg.pets) && cfg.pets.length > 0
+        ? cfg.pets.filter((p) => p && typeof p === 'object')
+        : [petCfg];
+    const pets = petList.map((item, index) => normalizePet(item, index));
 
     const merged = {
       main: {
-        pets: [pet],
+        pets,
         animations,
         animationWeights: cfg.animationWeights || { idle: 50, turn: 10, move: 20 },
         physics: Object.assign({}, DEFAULT_PHYSICS, cfg.physics || {}),
         confineToScreen: cfg.confineToScreen === true,
+        // 音效（全局，所有宠物共用）：渲染端 Sfx.configure 直接吃这个对象
+        sound: cfg.sound && typeof cfg.sound === 'object' ? cfg.sound : { enabled: true, volume: 0.35 },
         eventsRefreshSec: { whisper: Number(cfg.whisper && cfg.whisper.intervalSec) || 300 },
       },
     };
@@ -272,8 +296,11 @@ class PetHost {
     if (!cfg || cfg.enabled === false) return;
     const lines = Array.isArray(cfg.lines) ? cfg.lines.filter((l) => typeof l === 'string' && l.trim()) : [];
     if (lines.length === 0) return;
-    const pet = this.petsList[0];
-    if (!pet || pet.whisperEnabled === false) return;
+    // 多宠物：在**开启了碎碎念**的宠物里随机挑一只说话（原来恒取第一只，
+    // 第二只就只能干站着）。只有一只时行为与从前完全一致。
+    const candidates = this.petsList.filter((p) => p && p.whisperEnabled !== false);
+    if (candidates.length === 0) return;
+    const pet = candidates[Math.floor(Math.random() * candidates.length)];
 
     const min = Math.max(20, Number(cfg.minSec) || 180);
     const max = Math.max(min, Number(cfg.maxSec) || 420);

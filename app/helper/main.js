@@ -54,6 +54,8 @@ const fsPromises = require('node:fs/promises');
 const { decideWindowIgnore } = require('./pointer-target.js');
 // 宿主存活判定（issue #56：宿主退出 → 管道断开 → 自己退，绝不弹框、绝不留僵尸）
 const { HOST_POLL_MS, hostIsGone, isBrokenPipeError, parseHostPid } = require('./host-liveness.js');
+// 落点持久化与宿主同一份实现（本文件是被入口 require 的，同一个进程、同一个 userData）
+const settings = require('../settings');
 
 // 允许无用户手势直接播放（余额动画等）
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
@@ -364,6 +366,20 @@ function petWindowSize(size) {
 }
 
 /**
+ * 上次运行留下的落点表（petId → {rx, ry}，由入口经 YANGBIAO_RESTORE 注入）。
+ * 解析失败/未注入一律空表 = 全部按配置里的 corner 摆，绝不会因为一个坏字段就起不来。
+ * @returns {Record<string, {rx: number, ry: number}>}
+ */
+function restoreFromEnv() {
+  try {
+    const parsed = JSON.parse(process.env.YANGBIAO_RESTORE || '{}');
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
  * 桌面几何：**逐显示器的工作区列表** + 它们的外接矩形 + 主屏下标。
  *
  * 外接矩形（hull）仍然是渲染端视口 VIEW 的来源——它只用作坐标系原点与比例换算基准。
@@ -411,6 +427,7 @@ function createPetWindows() {
   const configUrl = process.env.YANGBIAO_CONFIG_URL || 'http://127.0.0.1:3080/yangbiao-7340/config';
   const pets = petsFromEnv();
   const scale = petScale();
+  const restore = restoreFromEnv();
   for (const pet of pets) {
     // 初始窗口尺寸也要吃缩放补偿，否则启动瞬间会有一次可见的尺寸跳变
     const { width, height } = petWindowSize(pet.size * scale);
@@ -541,6 +558,8 @@ function createPetWindows() {
           // 逐屏完整面板（含任务栏区）：抛掷越界侧探测用（任务栏条带不当墙，见 shared/physics.ts）
           panels: JSON.stringify(geo.panels),
           primaryIndex: String(geo.primaryIndex),
+          // 上次运行的落点（{rx, ry} 比例，缺省 null = 回配置里的 corner）
+          restore: JSON.stringify(restore[pet.id] || null),
         },
       })
       .catch((error) => {
@@ -752,6 +771,25 @@ app.whenReady().then(() => {
     const targetWin = windows.get(targetId);
     if (targetWin && !targetWin.isDestroyed()) {
       targetWin.webContents.send('pet:hit', { vx, vy });
+    }
+  });
+
+  // 落点持久化：渲染端在宠物**静下来 1.2s** 后才上报一次（拖拽/飞行/漫游期间一律不发），
+  // 所以这里的写盘频率与用户动作次数挂钩，不会逐帧刷盘。rx/ry 语义见 settings.writePosition。
+  // payload.rx === null = 清除（右键「回到初始位置」）。
+  ipcMain.on('pet:save-pos', (event, payload) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed()) return;
+    const petId = [...windows.keys()].find((id) => windows.get(id) === win);
+    if (!petId) return;
+    const clear = !payload || payload.rx === null || payload.ry === null;
+    const rx = Number(payload && payload.rx);
+    const ry = Number(payload && payload.ry);
+    if (!clear && !(Number.isFinite(rx) && Number.isFinite(ry))) return;
+    try {
+      settings.writePosition(app, petId, clear ? null : { rx, ry });
+    } catch (error) {
+      console.error('[yangbiao-helper] 保存落点失败：' + String((error && error.message) || error));
     }
   });
 

@@ -81,8 +81,45 @@ function writeState(app, patch) {
 }
 
 /**
+ * 每只宠物的落点（state.json 的 positions 段）。
+ *
+ * 值的语义与渲染端 customPos 完全一致：`{ rx, ry }` = 宠物**中心**在桌面外接矩形里的比例。
+ * 用比例而不是绝对像素，屏幕分辨率/缩放变了也不用迁移；显示器布局变了之后渲染端会把它
+ * 夹回可见区（S.clampPointToRegion），所以这里不做任何校验。
+ *
+ * @param {import('electron').App} app
+ * @returns {Record<string, {rx: number, ry: number}>}
+ */
+function readPositions(app) {
+  const state = readState(app);
+  const positions = state && state.positions;
+  return positions && typeof positions === 'object' ? positions : {};
+}
+
+/**
+ * 写入/清除一只宠物的落点（petId 为该宠物的 id）。
+ * @param {import('electron').App} app
+ * @param {string} petId
+ * @param {{rx: number, ry: number} | null} pos 传 null = 删除（「回到初始位置」用）
+ * @returns {object} 合并后的 state
+ */
+function writePosition(app, petId, pos) {
+  if (!petId) return readState(app);
+  const state = readState(app);
+  const positions = Object.assign({}, state.positions && typeof state.positions === 'object' ? state.positions : {});
+  if (pos && Number.isFinite(pos.rx) && Number.isFinite(pos.ry)) {
+    positions[petId] = { rx: pos.rx, ry: pos.ry };
+  } else {
+    delete positions[petId];
+  }
+  return writeState(app, { positions });
+}
+
+/**
  * overlay：把 state.json 里的偏好叠到宿主产出的成品配置上。
  * 只动 pet 上的两个字段——尺寸与"是否固定不动"，其余一律以配置文件为准。
+ * 多宠物时**只作用于第一只**：托盘的大小档位是"主宠"的旋钮，第二只按配置里的 size 走，
+ * 否则给小宠物点一下"大"，它会被瞬间吹成 620px。
  * @param {object} merged 宿主产出的 `{ main: {...} }`
  * @param {object} state state.json 内容
  * @returns {object} 同一个 merged（就地改）
@@ -103,5 +140,7 @@ module.exports = {
   ensureConfig,
   readState,
   writeState,
+  readPositions,
+  writePosition,
   applyStateOverlay,
 };

@@ -129,6 +129,23 @@ const BUBBLE_DURATION_MS = 10 * 1000; // 余额/碎碎念气泡展示时长（�
 // 外扩区透明且点击穿透（只有身体命中区可交互）。单点可调——按实际观感改这里。
 const WINDOW_MARGIN_RATIO = 0.5;
 
+/**
+ * 上次运行留下的落点（主进程经 query 注入的 `restore`）。
+ * `{ rx, ry }` = 宠物**中心**在桌面外接矩形里的比例，null = 没有记录（回配置里的 corner）。
+ * 比例与分辨率无关；显示器布局变过之后由 sprite 构造时夹回可见区。
+ */
+const RESTORE_POS = (() => {
+  try {
+    const v = JSON.parse(params.get('restore') || 'null');
+    if (!v || typeof v !== 'object') return null;
+    const rx = Number(v.rx);
+    const ry = Number(v.ry);
+    return Number.isFinite(rx) && Number.isFinite(ry) ? { rx, ry } : null;
+  } catch {
+    return null;
+  }
+})();
+
 // ---------- 全局状态 ----------
 const rootEl = document.getElementById('root');
 const errorEl = document.getElementById('pet-error');

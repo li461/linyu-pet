@@ -128,6 +128,9 @@ PetSprite.prototype.showBalanceNotice = function showBalanceNotice(state) {
 // 碎碎念展示（本宠物）：随机抽 events.whisper 动画 + 弹文本气泡（10s 消失，与余额同一语义）
 // image：host 随机抽定的配图名称（未开配图/池为空则空串，与浏览器端同一契约）
 PetSprite.prototype.showWhisper = function showWhisper(text, image) {
+  // 碎碎念音效：说话这件事本身有个"啵"的提示音（配置 sound.whisper 可单独关）。
+  // 放在动画池校验之前：即使这段配置坏了，声音也不该跟着哑掉。
+  if (window.Sfx) window.Sfx.play('whisper');
   const pool = this.animations.events?.whisper;
   if (!pool || pool.length === 0) {
     console.error('[yangbiao] 配置缺少 animations.events.whisper，无法播放碎碎念动画');

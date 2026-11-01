@@ -17,7 +17,7 @@ const path = require('node:path');
 const { app, BrowserWindow, dialog, screen } = require('electron');
 
 const { PetHost } = require('./host');
-const { ensureConfig, readState, applyStateOverlay } = require('./settings');
+const { ensureConfig, readState, readPositions, applyStateOverlay } = require('./settings');
 const trayApi = require('./tray');
 const { install: installLog } = require('./log');
 
@@ -40,6 +40,14 @@ if (IS_DPI_PROBE) {
   // 交给窗口层的探针分支：它读 screen.getPrimaryDisplay().scaleFactor 打印后自行退出
   require('./helper/main.js');
 } else {
+  // Chromium 原生 stderr 噪音：每解码一次 VP9+alpha 素材就打一条
+  //   `ffmpeg_common.cc(970) Unsupported pixel format: -1`
+  // 动画是"一段一个文件"、随机链每 10 秒左右换一段，于是这条就成了每 10 秒一次的节拍器。
+  // 它是无害的（画面、透明度都正常），而且**永远进不了 app.log**（app.log 只收我们自己 console 的输出；
+  // 这条是 Chromium 的 native stderr，双击启动时根本没有终端接它）——但一从命令行跑就刷屏。
+  // --log-level=3 只保留 FATAL，把 ERROR 档的这些噪音一起压掉。
+  // 排障要看全量日志时置 YANGBIAO_VERBOSE=1 即可恢复。
+  if (process.env.YANGBIAO_VERBOSE !== '1') app.commandLine.appendSwitch('log-level', '3');
   // 透明分层窗口在 Windows 的 DWM 硬件合成下有黑边/覆盖丢失的缺陷，改走软件合成。
   // 同 appendSwitch 一样，这条也只能在 ready 前调用。
   if (process.platform === 'win32') {
@@ -125,6 +133,9 @@ function main() {
 
     // 交给窗口层的三件东西：宠物清单、配置地址、宿主 PID（宿主没了窗口层会自己退）
     process.env.YANGBIAO_PETS = JSON.stringify(pets.map((pet) => ({ id: pet.id, size: pet.size })));
+    // 上次运行留下的落点（每只宠物一条 {rx, ry} 比例）：窗口层塞进 URL query，渲染端首帧就按它摆，
+    // 不再每次都回角落。空对象 / 缺字段时渲染端自动退回配置里的 corner。
+    process.env.YANGBIAO_RESTORE = JSON.stringify(readPositions(app));
     process.env.YANGBIAO_CONFIG_URL = host.configUrl;
     process.env.YANGBIAO_HOST_PID = String(process.pid);
     process.env.YANGBIAO_SCALE = '1';

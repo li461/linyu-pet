@@ -8,27 +8,63 @@
 // 托盘里调大小、开关机自启只写 %APPDATA%\阳飙\state.json，不会动这份文件。
 //
 // 字段分区：
-//   pet            单只宠物的外观与落点
+//   pets           宠物列表（数组，可以放多只；只有一只时写数组或单个 pet 都行）
 //   physics        拖拽甩出去后的物理手感
+//   sound          音效开关与音量（现场合成，无音频文件）
 //   whisper        本地碎碎念（离线台词池，按周期间隔随机说一句）
 //   animations     动画编排（哪些动作属于待机/点击/移动/小动作）
 //   animationWeights 待机时随机挑什么（权重）
 //
+// 【关于多宠物】现在默认有两只：阳飙（右下，420）与白霜（左下，300，带冷色滤镜）。
+// 不想要第二只：把它那段整个删掉，或者写 "display": "web"（独立包没有网页端 = 不显示）。
+// 想让两只长得完全不同，需要各自一套动画视频；共用素材时只能靠 filter 改配色。
 {
-  // ===================== 宠物本体 =====================
-  "pet": {
-    "id": "yangbiao",
-    "name": "阳飙",
-    // 宠物宽度（逻辑像素）。动画画布是 640×360，宠物实际占 234px 高，
-    // 这里给的是"窗口里宠物那一格"的宽度，调大整体等比放大。
-    "size": 420,
-    // 初始落点：corner = bottom-right / bottom-left / top-right / top-left
-    // 拖走之后本次运行会记住位置，重开回角落（和原版一致）
-    "position": { "corner": "bottom-right", "marginX": 24, "marginY": 96 },
-    // true = 不主动来回走动（只待机、只回应点击），适合专注时用
-    "fixedEnabled": false,
-    // false = 不说碎碎念（右键菜单里手动"说句话"仍然可用）
-    "whisperEnabled": true
+  // ===================== 宠物列表 =====================
+  "pets": [
+    {
+      "id": "yangbiao",
+      "name": "阳飙",
+      // 宠物宽度（逻辑像素）。动画画布是 640×360，宠物实际占 234px 高，
+      // 这里给的是"窗口里宠物那一格"的宽度，调大整体等比放大。
+      "size": 420,
+      // 初始落点：corner = bottom-right / bottom-left / top-right / top-left
+      // 拖走之后位置会被记住（state.json 的 positions），下次启动回到原处；
+      // 只有从没被拖过、或者点过右键「回到初始位置」之后，才按这里的 corner 摆。
+      "position": { "corner": "bottom-right", "marginX": 24, "marginY": 96 },
+      // true = 不主动来回走动（只待机、只回应点击），适合专注时用
+      "fixedEnabled": false,
+      // false = 不说碎碎念（右键菜单里手动"说句话"仍然可用）
+      "whisperEnabled": true
+      // filter：CSS 滤镜，改整体配色（见第二只的写法）。不写 = 原色
+    },
+    {
+      "id": "shuang",
+      "name": "白霜",
+      "size": 300,
+      "position": { "corner": "bottom-left", "marginX": 24, "marginY": 96 },
+      // 固定不动：第二只当"站岗的伴"，不来回走，省一份 CPU
+      "fixedEnabled": true,
+      "whisperEnabled": true,
+      // 共用同一套动画素材，靠滤镜做出冷色变体。想换风格就改这一行，例如：
+      //   剪影版："brightness(0.45) saturate(0.3)"
+      //   暖色版："sepia(0.4) saturate(1.8) brightness(1.05)"
+      "filter": "hue-rotate(200deg) saturate(1.6)"
+    }
+  ],
+
+  // ===================== 音效 ====================
+  // 全部是 WebAudio 现场合成的短音（最长 190ms），没有音频文件，不占体积、不联网。
+  // 不想听：enabled 改 false；只想去掉落地声：land 改 false。
+  "sound": {
+    "enabled": true,
+    // 0~1，0.35 大约是"安静房间里听得见、戴耳机不吵"的量
+    "volume": 0.35,
+    // 点击回应（两连"啾"）
+    "click": true,
+    // 说话/碎碎念（柔和的气音）
+    "whisper": true,
+    // 拖拽甩出去落地（闷响，强度随冲击速度变化）
+    "land": true
   },
 
   // ===================== 拖拽物理 ====================

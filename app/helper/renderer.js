@@ -55,6 +55,8 @@ async function loadConfig() {
     physics: (merged && merged.main && merged.main.physics) || S.DEFAULT_PHYSICS,
     // 抛掷锁定在当前屏幕（根字段；合并器已填内置默认 false）
     confineToScreen: (merged && merged.main && merged.main.confineToScreen) === true,
+    // 音效开关与音量（顶层全局；缺字段由 Sfx 自己按"开启/0.35"兜底）
+    sound: (merged && merged.main && merged.main.sound) || null,
   };
 }
 
@@ -63,6 +65,8 @@ async function boot() {
   try {
     const cfg = await loadConfig();
     config = cfg;
+    // 音效配置先落地：后面建 sprite 时点击/落地/碎碎念就能立刻发声
+    if (window.Sfx) window.Sfx.configure(cfg.sound);
     hideError();
     const pets = cfg.pets.filter((p) => S.isDesktopVisible(p.display));
     if (pets.length === 0) {
