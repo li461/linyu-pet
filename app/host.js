@@ -49,17 +49,42 @@ const MIME = {
 };
 
 /**
+ * 规范化一组动画编排（就地补最小骨架）。
+ * renderer 的菜单与随机链会直接读 `animations.moves.actions` / `animations.idle[0]`，
+ * 缺字段会抛错或让 playOnce(undefined) 卡住当前动画，所以每个字段都要有安全默认。
+ * @param {object} animations
+ * @returns {object} 同一个对象
+ */
+function normalizeAnimations(animations) {
+  animations.moves =
+    animations.moves && Array.isArray(animations.moves.actions)
+      ? animations.moves
+      : { default: { minDist: 60, maxDist: 220, margin: 20, leadSec: 2, tailSec: 2 }, actions: [] };
+  if (!Array.isArray(animations.idle)) animations.idle = [];
+  if (!Array.isArray(animations.turn)) animations.turn = [];
+  if (!Array.isArray(animations.drag)) animations.drag = [];
+  if (!Array.isArray(animations.clicks)) animations.clicks = [];
+  if (!Array.isArray(animations.categories)) animations.categories = [];
+  animations.events = animations.events && typeof animations.events === 'object' ? animations.events : {};
+  return animations;
+}
+
+/**
  * 单只宠物的规范化：老的单个 `pet` 对象与新的 `pets[]` 数组元素走同一条路。
  * 只补默认值、不改语义——配置文件写什么就是什么。
  * @param {object} cfg 配置里的一只宠物
  * @param {number} index 在列表中的下标（用来生成 id/名字兜底）
+ * @param {string} [group] 所属角色组（额外角色组用它做 id 兜底，避免两组都叫 yangbiao）
  * @returns {object} 渲染端认的成品 pets[] 元素
  */
-function normalizePet(cfg, index) {
+function normalizePet(cfg, index, group) {
   const c = cfg && typeof cfg === 'object' ? cfg : {};
+  const groupKey = group && group !== 'main' ? String(group) : '';
+  const fallbackId = groupKey ? (index === 0 ? groupKey : `${groupKey}-${index + 1}`) : index === 0 ? 'yangbiao' : `yangbiao-${index + 1}`;
+  const fallbackName = groupKey ? (index === 0 ? groupKey : `${groupKey}${index + 1}号`) : index === 0 ? '阳飙' : `阳飙${index + 1}号`;
   return {
-    id: String(c.id || (index === 0 ? 'yangbiao' : `yangbiao-${index + 1}`)),
-    name: String(c.name || (index === 0 ? '阳飙' : `阳飙${index + 1}号`)),
+    id: String(c.id || fallbackId),
+    name: String(c.name || fallbackName),
     size: Number(c.size) > 0 ? Number(c.size) : 420,
     // 独立包没有余额/工作状态数据源：这两个开关恒为 false，避免菜单里出现点不开的项
     balanceEnabled: false,
@@ -103,6 +128,8 @@ class PetHost {
     /** @type {Record<string, Record<string, {counter:number, data:unknown}>>} */
     this.pets = {};
     this.config = null;
+    /** 素材根 → assets 下的子目录（loadConfig 填充；缺省全部回落 animation） */
+    this.assetDirs = { main: 'animation' };
     this.whisperTimer = null;
     this.whisperLast = '';
   }
@@ -117,10 +144,14 @@ class PetHost {
     return `${this.origin}${ROUTE_PREFIX}/config`;
   }
 
-  /** 当前宠物实例列表（拍平后，只含 desktop/both） */
+  /** 当前宠物实例列表（拍平所有角色组，顺序 = 配置里 main → cast 的键顺序） */
   get petsList() {
-    const entry = this.config && this.config.main;
-    return entry && Array.isArray(entry.pets) ? entry.pets : [];
+    if (!this.config) return [];
+    const out = [];
+    for (const conf of Object.values(this.config)) {
+      if (conf && Array.isArray(conf.pets)) out.push(...conf.pets);
+    }
+    return out;
   }
 
   /**
@@ -194,17 +225,7 @@ class PetHost {
 
     const petCfg = cfg.pet && typeof cfg.pet === 'object' ? cfg.pet : {};
     const animations = cfg.animations && typeof cfg.animations === 'object' ? cfg.animations : {};
-    // renderer 的菜单/随机链会直接读 animations.moves.actions，缺了会抛错：这里补齐最小骨架
-    animations.moves =
-      animations.moves && Array.isArray(animations.moves.actions)
-        ? animations.moves
-        : { default: { minDist: 60, maxDist: 220, margin: 20, leadSec: 2, tailSec: 2 }, actions: [] };
-    if (!Array.isArray(animations.idle)) animations.idle = [];
-    if (!Array.isArray(animations.turn)) animations.turn = [];
-    if (!Array.isArray(animations.drag)) animations.drag = [];
-    if (!Array.isArray(animations.clicks)) animations.clicks = [];
-    if (!Array.isArray(animations.categories)) animations.categories = [];
-    animations.events = animations.events && typeof animations.events === 'object' ? animations.events : {};
+    normalizeAnimations(animations);
 
     // 多宠物：配置可以写 `pets: [ {...}, {...} ]`（每只一套外观/尺寸/角落/滤镜）；
     // 老配置只有单个 `pet` 对象，等价于只有一只的列表。两种写法都认，谁在 `pets` 里谁生效。
@@ -226,6 +247,33 @@ class PetHost {
         eventsRefreshSec: { whisper: Number(cfg.whisper && cfg.whisper.intervalSec) || 300 },
       },
     };
+
+    // 额外角色组（`cast`）：每组自带一套动画素材目录与自己的动画池。
+    // 为什么需要它：不同的角色是**两套不同的视频素材**（阳飙灰白狐 / 凌宇薄荷绿狐），
+    // 渲染端按 assetRoot（= 本层键名）拼 `/thumb/<root>/<name>.webm`，宿主据此映射到不同目录。
+    // 组内不写 animations 就继承 main 的编排；但继承来的动作名如果在这组素材里没有，会 404，
+    // 所以自带素材的角色**必须显式写自己的 animations**（只列它真有的那几段）。
+    /** @type {Record<string, string>} 素材根 → assets 下的子目录名 */
+    const assetDirs = { main: 'animation' };
+    if (cfg.cast && typeof cfg.cast === 'object') {
+      for (const [key, rawGroup] of Object.entries(cfg.cast)) {
+        const group = rawGroup && typeof rawGroup === 'object' ? rawGroup : {};
+        const list = Array.isArray(group.pets) ? group.pets.filter((p) => p && typeof p === 'object') : [];
+        if (list.length === 0) continue;
+        const groupAnims = group.animations && typeof group.animations === 'object' ? group.animations : animations;
+        normalizeAnimations(groupAnims);
+        merged[key] = {
+          pets: list.map((item, index) => normalizePet(item, index, key)),
+          animations: groupAnims,
+          animationWeights: group.animationWeights || merged.main.animationWeights,
+          physics: merged.main.physics,
+          confineToScreen: merged.main.confineToScreen,
+          eventsRefreshSec: merged.main.eventsRefreshSec,
+        };
+        assetDirs[key] = String(group.assetDir || `animation-${key}`);
+      }
+    }
+    this.assetDirs = assetDirs;
 
     this.config = this.applyOverlay(merged, cfg);
     this.whisperConfig = Object.assign(
@@ -382,10 +430,13 @@ class PetHost {
       return this.send(res, 200, { ok: true });
     }
     if (route.startsWith('/thumb/')) {
-      // /thumb/<素材根>/<动画名>.webm —— 素材根只用于区分实例，单宠包里所有根都指向同一目录
+      // /thumb/<素材根>/<动画名>.webm —— 素材根 = 角色组键名，映射到 assets 下的子目录
+      // （main → assets/animation，额外角色组 → 它在配置 cast.<key>.assetDir 指定的目录）
       const rest = route.slice('/thumb/'.length);
+      const root = decodeURIComponent(rest.slice(0, rest.indexOf('/')));
       const name = rest.slice(rest.indexOf('/') + 1);
-      return this.sendFile(req, res, path.join(this.appRoot, 'assets', 'animation'), name);
+      const dir = (this.assetDirs && this.assetDirs[root]) || 'animation';
+      return this.sendFile(req, res, path.join(this.appRoot, 'assets', dir), name);
     }
     if (route.startsWith('/font/')) {
       const name = route.slice('/font/'.length);
