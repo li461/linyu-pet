@@ -1,7 +1,9 @@
 # 依赖与构建产物
 node_modules/
 dist/
+dist*/
 release/
+release*/
 .tmp/
 
 # 本机工具（ffmpeg 体积大且按平台不同，需要时自行放入）

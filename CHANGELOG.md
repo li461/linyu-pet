@@ -10,7 +10,7 @@
 - `app/main.js`：应用入口，定名 `阳飙`、用户目录 `%APPDATA%\yangbiao`、单实例、启动顺序、托盘接线
 - `app/tray.js`：托盘菜单（显示隐藏 / 四档大小 / 固定不动 / 开机自启 / 重载配置 / 打开配置文件 / 退出）
 - `app/settings.js`：用户配置与 `state.json` 的读写、overlay 合并（托盘改的偏好不污染手写配置）
-- `app/dpi.js`：主屏缩放决策从窗口层抽出，改到 ready 之前执行（`force-device-scale-factor` 只在 ready 前有效）
+- `app/dpi.js`：主屏缩放决策从窗口层抽出，改到 ready 之前执行（`force-device-scale-factor` 只在 ready 前有效）；打包版首次启动不再 spawn 探测子进程，改用"先按系统默认缩放跑，ready 后把真实缩放写进缓存"，第二次启动自动线性化；打包版首次启动不再 spawn 探测子进程，改用"先按系统默认缩放跑，ready 后把真实缩放写进缓存"，第二次启动自动线性化
 - `app/jsonc.js`：认字符串的 JSONC 解析（配置里大量 `http://` 不会被当成注释）
 - `app/log.js`：文件日志。打包后 exe 没有控制台，"双击没反应"只能靠它定位
 - `config/default.config.jsonc`：单宠配置结构（宠物 / 物理 / 碎碎念台词池 / 动画编排 / 随机权重）

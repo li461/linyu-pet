@@ -87,7 +87,7 @@ function probe(app, userDataDir) {
       YANGBIAO_SMOKE: '0',
       YANGBIAO_DSF_DECIDED: '0',
     }),
-    timeout: 20000,
+    timeout: 8000,
     encoding: 'utf8',
     windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -121,6 +121,12 @@ function decide(app, userDataDir) {
   // 排障开关：YANGBIAO_FORCE_DSF=0 关闭本机制；正数 = 强制该值
   if (process.env.YANGBIAO_FORCE_DSF === '0') return { primary: 0, forced: 0 };
   const cached = readCache(userDataDir);
+  if (!cached && app.isPackaged) {
+    // 打包后**不 spawn 探测子进程**：GUI 子进程在部分机器上会被安全软件卡住（实测挂死，
+    // 表现是"双击没反应"且没有日志）。首次启动先用系统默认的逐屏 DIP 渲染，
+    // ready 之后再把真实 scaleFactor 写进缓存，第二次启动自动用上线性化。
+    return { primary: 0, forced: 0 };
+  }
   const primary = cached || probe(app, userDataDir);
   console.log(`[dpi] ${cached ? '缓存命中' : '探测'} primary=${primary} 累计 ${Math.round(process.uptime() * 1000)}ms`);
   const override = Number(process.env.YANGBIAO_FORCE_DSF);
@@ -129,4 +135,24 @@ function decide(app, userDataDir) {
   return { primary, forced };
 }
 
-module.exports = { DPI_MARK, decide, parseProbeOutput, readCache, writeCache };
+/**
+ * ready 之后补写主屏缩放缓存（首次启动没有缓存时调用）。
+ * 此时若线性化没启用（forced=0），screen API 报的就是真实缩放。
+ * @param {import('electron').App} app
+ * @param {string} userDataDir
+ * @param {import('electron').Screen} screen
+ */
+function rememberPrimaryScale(app, userDataDir, screen) {
+  if (readCache(userDataDir) > 0) return;
+  try {
+    const value = screen.getPrimaryDisplay().scaleFactor;
+    if (Number.isFinite(value) && value > 0) {
+      writeCache(userDataDir, value);
+      console.log(`[dpi] 记录主屏缩放 ${value}（下次启动启用线性化）`);
+    }
+  } catch (error) {
+    console.error('[dpi] 记录缩放失败：', error && error.message);
+  }
+}
+
+module.exports = { DPI_MARK, decide, parseProbeOutput, readCache, writeCache, rememberPrimaryScale };

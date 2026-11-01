@@ -14,7 +14,7 @@
 
 const path = require('node:path');
 
-const { app, BrowserWindow, dialog } = require('electron');
+const { app, BrowserWindow, dialog, screen } = require('electron');
 
 const { PetHost } = require('./host');
 const { ensureConfig, readState, applyStateOverlay } = require('./settings');
@@ -25,7 +25,11 @@ const { install: installLog } = require('./log');
 const APP_ROOT = path.resolve(__dirname, '..');
 
 /** DPI 探针子进程：由窗口层在 ready 前 spawn，只打印主屏缩放就退出，不能走完整启动 */
-const IS_DPI_PROBE = process.argv.includes('--yangbiao-dpi-probe');
+// 两个条件都要认：命令行开关（父进程 spawn 时传的）与环境变量（dpi.js 注入）。
+// 只看命令行会漏：打包后 Chromium 可能吞掉未知的裸开关参数，子进程便会重新走完整启动，
+// 而它又没有缓存 → 再 spawn 一个 → 递归。这是实测踩过的坑。
+const IS_DPI_PROBE =
+  process.argv.includes('--yangbiao-dpi-probe') || process.env.YANGBIAO_DPI_PROBE === '1';
 
 // 必须在任何 getPath('userData') 之前定名：否则 Chromium profile 会落到 %APPDATA%\Electron
 // （所有以脚本方式启动的 Electron 共用的公共目录）。名字用中文、路径用 ASCII，两边都要。
@@ -80,6 +84,8 @@ function main() {
   app.whenReady().then(async () => {
     // 打包后没有控制台：日志落 %APPDATA%\yangbiao\app.log，出问题先看它
     installLog(app.getPath('userData'));
+    // 首次启动（没有缩放缓存）时把真实主屏缩放记下来，下次启动才启用 DPI 线性化
+    require('./dpi').rememberPrimaryScale(app, app.getPath('userData'), screen);
     console.log('[yangbiao] 启动 ' + app.getVersion() + (app.isPackaged ? ' (packaged)' : ' (dev)') + ' uptime=' + Math.round(process.uptime() * 1000) + 'ms');
 
     let configPath;
