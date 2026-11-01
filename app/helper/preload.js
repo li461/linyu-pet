@@ -57,4 +57,13 @@ contextBridge.exposeInMainWorld('petBridge', {
   savePosition(petId, rx, ry) {
     ipcRenderer.send('pet:save-pos', { petId, rx, ry });
   },
+  // 逐项功能开关：托盘勾选后主进程推一份完整开关表过来，渲染端就地应用（不重载页面）。
+  // 只在启动时读一次配置 + 这里订阅增量，两条路径都不会漏。
+  onSwitches(cb) {
+    ipcRenderer.on('pet:switches', (e, sw) => cb(sw));
+  },
+  // 右键菜单里勾选开关：只发请求，主进程写盘后会用 pet:switches 广播回来（单一数据来源）
+  setSwitch(key, value) {
+    ipcRenderer.send('pet:switch', { key, value: !!value });
+  },
 });

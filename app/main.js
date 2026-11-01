@@ -18,6 +18,7 @@ const { app, BrowserWindow, dialog, screen } = require('electron');
 
 const { PetHost } = require('./host');
 const { ensureConfig, readState, readPositions, applyStateOverlay } = require('./settings');
+const switches = require('./switches');
 const trayApi = require('./tray');
 const { install: installLog } = require('./log');
 
@@ -112,6 +113,8 @@ function main() {
       appRoot: APP_ROOT,
       // 托盘改的尺寸/固定开关是 overlay：配置文件始终由用户掌握
       applyOverlay: (merged) => applyStateOverlay(merged, readState(app)),
+      // 逐项开关：宿主每次生成配置时现读，托盘一改、重载一下就是新的
+      getSwitches: () => switches.readSwitches(app),
       onReload: () => reloadWindows(),
       log: (line) => console.log(line),
     });
@@ -135,7 +138,10 @@ function main() {
     process.env.YANGBIAO_PETS = JSON.stringify(pets.map((pet) => ({ id: pet.id, size: pet.size })));
     // 上次运行留下的落点（每只宠物一条 {rx, ry} 比例）：窗口层塞进 URL query，渲染端首帧就按它摆，
     // 不再每次都回角落。空对象 / 缺字段时渲染端自动退回配置里的 corner。
-    process.env.YANGBIAO_RESTORE = JSON.stringify(readPositions(app));
+    // 开关「记住位置」关掉时**整段不注入**——不是"注入了再忽略"，这样连首帧都不会被旧记录拽走。
+    process.env.YANGBIAO_RESTORE = JSON.stringify(
+      switches.readSwitches(app).posMemory === false ? {} : readPositions(app),
+    );
     process.env.YANGBIAO_CONFIG_URL = host.configUrl;
     process.env.YANGBIAO_HOST_PID = String(process.pid);
     process.env.YANGBIAO_SCALE = '1';
@@ -165,9 +171,29 @@ function main() {
         host.reload();
         reloadWindows();
       },
+      // 逐项开关：**不重建窗口、不重载页面**，只写盘 + 广播一份最新开关，
+      // 渲染端就地应用。这是"关掉一项不影响其他项"的关键——重载会打断其它正在进行的交互。
+      // 统一走 app 事件，托盘与右键菜单两条入口共用同一套下发逻辑。
+      onSwitchChange: (key, value) => {
+        const next = switches.setSwitch(app, key, value);
+        app.emit('yangbiao:switches', next);
+        return next;
+      },
     };
     trayApi.createTray(trayDeps);
     if (state.autoStart === true) trayApi.applyAutoStart(app, true);
+
+    // 开关变更的唯一出口（托盘勾选 / 宠物右键菜单都会发这个事件）：
+    //   1) 宿主重排碎碎念定时器（关掉就不再冒泡）
+    //   2) 广播给所有窗口，渲染端就地应用
+    //   3) 刷新托盘勾选状态
+    app.on('yangbiao:switches', (next) => {
+      if (host) host.setSwitches(next);
+      for (const win of petWindows()) {
+        if (win && !win.isDestroyed()) win.webContents.send('pet:switches', next);
+      }
+      trayApi.refresh(trayDeps);
+    });
 
     // 排障：设置 YANGBIAO_DEBUG_WIN=1 时打印窗口几何与可见性
     if (process.env.YANGBIAO_DEBUG_WIN === '1') {

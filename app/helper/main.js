@@ -56,6 +56,7 @@ const { decideWindowIgnore } = require('./pointer-target.js');
 const { HOST_POLL_MS, hostIsGone, isBrokenPipeError, parseHostPid } = require('./host-liveness.js');
 // 落点持久化与宿主同一份实现（本文件是被入口 require 的，同一个进程、同一个 userData）
 const settings = require('../settings');
+const switchesStore = require('../switches');
 
 // 允许无用户手势直接播放（余额动画等）
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
@@ -793,6 +794,21 @@ app.whenReady().then(() => {
     }
   });
 
+  // 逐项功能开关：宠物右键菜单里勾选后从这里进（托盘的入口在 main.js，两边最终走同一个 app 事件）。
+  // 只做"写盘 + 广播"，具体效果各模块自己收：宿主重排碎碎念定时器、渲染端 applySwitches。
+  ipcMain.on('pet:switch', (event, payload) => {
+    const key = payload && typeof payload.key === 'string' ? payload.key : '';
+    const value = !!(payload && payload.value === true);
+    if (!switchesStore.KEYS.includes(key)) return;
+    try {
+      const next = switchesStore.setSwitch(app, key, value);
+      // 统一出口：main.js 监听这个事件做 宿主同步 + 全窗口广播 + 托盘刷新
+      app.emit('yangbiao:switches', next);
+    } catch (error) {
+      console.error('[yangbiao-helper] 写开关失败：' + String((error && error.message) || error));
+    }
+  });
+
   // 点击穿透翻转：renderer 在光标进/出身体命中区时上报；穿透期间仍保留 forward（mousemove 继续转发）。
   // 兜底轮询（见 createPetWindows）也走同一个出口 setWindowIgnore，两条通道共享同一份镜像状态。
   ipcMain.on('pet:set-interactive', (event, interactive) => {
@@ -906,6 +922,21 @@ app.whenReady().then(() => {
               window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: 280, clientY: 240, screenX: 280, screenY: 240, pointerId: 92 }));
               out.afterDrag = stage.style.transform;
               return out;
+            })(),
+            switchRoundTrip: await (async function () {
+              // 逐项开关的端到端自检：renderer 发请求 → 主进程写盘 → 广播回来 → 渲染端应用。
+              // 断言"回来后这一项变了、其他项没变"，这正是"逐项独立、状态正确更新"的定义。
+              var before = Object.assign({}, window.__yangbiaoDebug.switches || {});
+              window.petBridge.setSwitch('wander', before.wander === false);
+              await new Promise(function (r) { setTimeout(r, 600); });
+              var after = Object.assign({}, window.__yangbiaoDebug.switches || {});
+              var others = Object.keys(before).filter(function (k) { return k !== 'wander'; });
+              return {
+                before: before,
+                after: after,
+                flipped: before.wander !== after.wander,
+                othersUnchanged: others.every(function (k) { return before[k] === after[k]; }),
+              };
             })(),
             releaseKeptPosition: await (async function () {
               // 独立不变量：把宠物先拖到工作区内的固定安全点（600,300），松手后窗口位置必须原地不动。

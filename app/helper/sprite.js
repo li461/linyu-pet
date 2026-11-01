@@ -89,6 +89,8 @@ class PetSprite {
     this.moveToken = 0;
     this.pendingMove = null;
     this.customPos = null; // 拖拽后的会话内位置（{rx, ry} 比例）；没有记录时回配置角落
+    // 逐项功能开关（托盘控制）：缺省全开，boot 后由 renderer 用配置里的真值覆盖
+    this.switches = {};
     // 上次运行的落点（state.json 持久化 → 主进程 → URL query）：直接当成本次会话的初始位置，
     // 于是重开不再跳回角落。比例与分辨率无关，但显示器布局可能已经变了 → 夹回可见区，
     // 否则宠物会停在一块已经不存在的屏上（表现为"启动后看不见"）。
@@ -312,6 +314,8 @@ class PetSprite {
    * 主进程落 state.json 的 positions[petId]，下次启动经 URL query 还原。
    */
   schedulePosSave() {
+    // 开关「记住位置」关掉：连排程都不进（不是排了再丢弃），也避免重启后被旧记录拽回去
+    if (this.switches.posMemory === false) return;
     if (!window.petBridge || !window.petBridge.savePosition) return;
     if (this.posSaveTimer !== null) window.clearTimeout(this.posSaveTimer);
     this.posSaveTimer = window.setTimeout(() => {
@@ -465,6 +469,46 @@ class PetSprite {
     this.switchTo(name, true);
   }
 
+  /**
+   * 应用逐项功能开关（托盘勾选后由 renderer 调用；启动时也会调一次）。
+   *
+   * 分工原则：**有副作用的项在这里收尾，纯判断项留在各自入口**。
+   * 这样关掉一项不会顺手把别的东西停掉——比如关「点击回应」不影响拖拽，
+   * 关「音效」不影响动画，关「自动碎碎念」仍然可以右键手动说句话。
+   *
+   * @param {Record<string, boolean>} sw 完整开关表（缺字段按开启处理）
+   */
+  applySwitches(sw) {
+    const prev = this.switches || {};
+    this.switches = sw && typeof sw === 'object' ? sw : {};
+    const s = this.switches;
+    // 自动碎碎念关掉：已经弹出来的那条也收起来（它只是展示层，不影响其它气泡类型）
+    if (s.whisper === false && prev.whisper !== false) this.clearWhisperBubble();
+    // 主动走动关掉：正在走的那一段就地收住，不瞬移（stopMove 只清 rAF 与计时器）
+    if (s.wander === false && this.moveRef !== null) this.stopMove();
+    // 记住位置关掉：除了不再写盘，把已有记录也清掉——否则"关了记忆却还回到老地方"更难解释
+    if (s.posMemory === false && prev.posMemory !== false) {
+      if (this.posSaveTimer !== null) {
+        window.clearTimeout(this.posSaveTimer);
+        this.posSaveTimer = null;
+      }
+      if (window.petBridge && window.petBridge.savePosition) window.petBridge.savePosition(this.pet.id, null, null);
+    }
+    return this.switches;
+  }
+
+  /** 收起碎碎念气泡（不动余额/工作状态那几种槽位） */
+  clearWhisperBubble() {
+    if (this.whisperTimer !== null) {
+      window.clearTimeout(this.whisperTimer);
+      this.whisperTimer = null;
+    }
+    if (!this.whisperOn) return;
+    this.whisperOn = false;
+    this.whisperView = null;
+    this.renderBubble();
+  }
+
   // 动画链（与浏览器 pickNext 语义一致，纯逻辑在 shared）
   playIdle() {
     this.stopMove();
@@ -472,7 +516,8 @@ class PetSprite {
     const roll = Math.random();
     // 宠物固定（pets[].fixedEnabled）：掷骰时把「转向 / 移动」两档权重按 0 算（与浏览器同一份
     // 决策）——随机链不再让宠物自己翻朝向或走开。右键菜单点播与 /anim 接口不走这里，不受影响。
-    const k = S.rollKind(roll, animationWeights, { fixed: this.pet.fixedEnabled });
+    // 运行时开关「主动走动」也并进同一个 fixed 位：配置写 fixed 的宠物，打开开关也不会走动。
+    const k = S.rollKind(roll, animationWeights, { fixed: this.pet.fixedEnabled || this.switches.wander === false });
     let next;
     if (k === 'idle') {
       next = S.pick(animations.idle, this.anim);
@@ -824,6 +869,9 @@ class PetSprite {
   onPointerDown(e) {
     // 只认左键：右键进入拖拽判定会与右键菜单打架（右键不拖拽，两端一致）
     if (e.button !== 0) return;
+    // 开关「可拖拽」关掉：不进入拖拽状态机。注意这里只挡拖拽——点击（onClick 走 click 事件）
+    // 仍然照常，所以人可以关掉拖拽而不失去点击回应。
+    if (this.switches.drag === false) return;
     // 抓取速度日志：stopThrow 之前读，否则飞行速度就没了；静止时记录 0（与浏览器同构）
     const grabState = this.throwState;
     console.log(
@@ -1049,6 +1097,13 @@ class PetSprite {
   onClick() {
     const d = this.dragState;
     if (d.active || d.dragging || this.justDragged) return;
+    // 开关「点击回应」关掉：不做动作也不出声，但**保留"点一下让飞行的它停下"**——
+    // 那属于抛掷手感的一部分，关掉点击响应不该让它在屏幕里一直飞。
+    if (this.switches.click === false) {
+      this.stopThrow();
+      this.stopMove();
+      return;
+    }
     // 积分判定已在 onPointerDown（按下即触发）完成：
     // 本次按下已触发过积分 → 只收手停住、**不**再播普通点击动画（粒子+弹窗即反馈，与浏览器同构）
     if (this.pressScoreFired) {
@@ -1111,6 +1166,18 @@ class PetSprite {
       { label: '重载配置', action: 'reload' },
     );
     const tree = tools.concat(S.buildMenuTree(this.animations));
+    // 功能开关：每项一个"开/关"叶节点，点一下就切换。真正落盘与下发在主进程，
+    // 这里只发请求；本窗口随后会收到 pet:switches 广播并就地刷新自身行为。
+    const sw = this.switches || {};
+    tree.push({
+      label: '功能开关',
+      children: SWITCH_ITEMS.map((it) => ({
+        label: (sw[it.key] !== false ? '✓ ' : '　 ') + it.label,
+        action: 'switch',
+        key: it.key,
+        value: sw[it.key] === false, // 点一下 = 取反
+      })),
+    });
     if (!tree.length) return;
     this.menuOpen = true;
     this.setInteractive(true); // 菜单是窗口内 DOM：悬停期间整窗保持可交互，关闭后恢复命中区穿透
@@ -1136,6 +1203,13 @@ class PetSprite {
   onMenuAction(leaf) {
     this.closeMenu();
     if (!leaf || typeof leaf !== 'object') return;
+    if (leaf.action === 'switch') {
+      // 只发请求：主进程写盘后会广播回来，applySwitches 再做实际效果（音效/气泡/漫游…）
+      if (window.petBridge && window.petBridge.setSwitch) {
+        window.petBridge.setSwitch(leaf.key, leaf.value === true);
+      }
+      return;
+    }
     if (leaf.action === 'show-balance') {
       this.showBalanceFromMenu(); // 立即拉余额并展示（无需等 1s 触发轮询，展示路径与周期触发一致）
       return;

@@ -118,6 +118,11 @@ class PetHost {
     this.configPath = options.configPath;
     this.appRoot = options.appRoot;
     this.applyOverlay = options.applyOverlay || ((cfg) => cfg);
+    // 逐项开关的读取口：主进程传进来（读 state.json）；没传就当"全开"，
+    // 这样 host 单独拿来跑测试时不会因为缺开关而静默失能
+    this.getSwitches = typeof options.getSwitches === 'function' ? options.getSwitches : () => ({});
+    /** 托盘刚改过、还没落盘的开关快照（避免磁盘读写与菜单点击之间的竞态） */
+    this.switchOverride = null;
     this.onReload = options.onReload || (() => {});
     this.log = options.log || ((line) => console.log(line));
 
@@ -142,6 +147,29 @@ class PetHost {
   /** 供主进程/CONFIG_URL 用的完整 config 地址 */
   get configUrl() {
     return `${this.origin}${ROUTE_PREFIX}/config`;
+  }
+
+  /**
+   * 当前生效的逐项开关（缺字段按"开"处理）。
+   * 优先用内存快照：托盘点完立刻生效，不等磁盘；没有快照读主进程给的读取口。
+   * @returns {Record<string, boolean>}
+   */
+  currentSwitches() {
+    const raw = this.switchOverride || this.getSwitches() || {};
+    return raw && typeof raw === 'object' ? raw : {};
+  }
+
+  /**
+   * 应用一份新的开关表（主进程在托盘点击后调用）。
+   * 只做两件事：记住快照、重排碎碎念定时器——关掉就真的不再冒泡，
+   * 不用等重启或重载配置。其余项的即时效果由渲染端负责（它收到 IPC 就地应用）。
+   * @param {Record<string, boolean>} next
+   * @returns {Record<string, boolean>}
+   */
+  setSwitches(next) {
+    this.switchOverride = next && typeof next === 'object' ? next : null;
+    this.scheduleWhisper();
+    return this.currentSwitches();
   }
 
   /** 当前宠物实例列表（拍平所有角色组，顺序 = 配置里 main → cast 的键顺序） */
@@ -245,6 +273,9 @@ class PetHost {
         // 音效（全局，所有宠物共用）：渲染端 Sfx.configure 直接吃这个对象
         sound: cfg.sound && typeof cfg.sound === 'object' ? cfg.sound : { enabled: true, volume: 0.35 },
         eventsRefreshSec: { whisper: Number(cfg.whisper && cfg.whisper.intervalSec) || 300 },
+        // 逐项功能开关（state.json 的 switches）：渲染端启动时据此初始化，
+        // 运行期变化由主进程经 IPC 直接推给窗口，不重建窗口、不重载页面
+        switches: this.currentSwitches(),
       },
     };
 
@@ -342,6 +373,9 @@ class PetHost {
     this.whisperTimer = null;
     const cfg = this.whisperConfig;
     if (!cfg || cfg.enabled === false) return;
+    // 逐项开关「自动碎碎念」：关掉就彻底不排下一次（手动右键「说句话」走 /whisper，
+    // 不经过这里，所以那条路径不受影响——这是刻意分开的）。
+    if (this.currentSwitches().whisper === false) return;
     const lines = Array.isArray(cfg.lines) ? cfg.lines.filter((l) => typeof l === 'string' && l.trim()) : [];
     if (lines.length === 0) return;
     // 多宠物：在**开启了碎碎念**的宠物里随机挑一只说话（原来恒取第一只，

@@ -57,7 +57,34 @@ async function loadConfig() {
     confineToScreen: (merged && merged.main && merged.main.confineToScreen) === true,
     // 音效开关与音量（顶层全局；缺字段由 Sfx 自己按"开启/0.35"兜底）
     sound: (merged && merged.main && merged.main.sound) || null,
+    // 逐项功能开关（全局；缺字段按开启处理）
+    switches: (merged && merged.main && merged.main.switches) || {},
   };
+}
+
+/** 当前生效的开关表（启动时来自配置，运行期来自主进程推送） */
+let switches = {};
+
+/**
+ * 音效要同时满足两个条件才出声：配置文件 `sound.enabled` 与开关「音效」。
+ * 两者是"与"关系——配置文件关了就一直静音，开关打开也不会偷偷响。
+ * @param {Record<string, boolean>} sw
+ */
+function applySoundSwitch(sw) {
+  if (!window.Sfx) return;
+  const base = (config && config.sound) || {};
+  window.Sfx.configure({ enabled: base.enabled !== false && sw.sound !== false });
+}
+
+/**
+ * 应用一份开关表到所有宠物（启动与热更新共用同一条路径）。
+ * @param {Record<string, boolean>} sw
+ */
+function applySwitchesToSprites(sw) {
+  switches = sw && typeof sw === 'object' ? sw : {};
+  if (window.__yangbiaoDebug) window.__yangbiaoDebug.switches = switches;
+  applySoundSwitch(switches);
+  for (const s of sprites) s.applySwitches(switches);
 }
 
 // ---------- 启动（配置校验通过才建 sprite；失败大声报错 + 5s 自动重试） ----------
@@ -65,8 +92,9 @@ async function boot() {
   try {
     const cfg = await loadConfig();
     config = cfg;
-    // 音效配置先落地：后面建 sprite 时点击/落地/碎碎念就能立刻发声
-    if (window.Sfx) window.Sfx.configure(cfg.sound);
+    switches = cfg.switches || {};
+    // 音效配置先落地：后面建 sprite 时点击/落地/碎碎念就能立刻发声（同时受开关「音效」约束）
+    applySoundSwitch(switches);
     hideError();
     const pets = cfg.pets.filter((p) => S.isDesktopVisible(p.display));
     if (pets.length === 0) {
@@ -85,6 +113,7 @@ async function boot() {
     sprites = [new PetSprite(pet)];
     window.__yangbiaoDebug.configOk = true;
     window.__yangbiaoDebug.spriteCount = sprites.length;
+    applySwitchesToSprites(switches);
     for (const s of sprites) s.playIdle();
     startLoops();
   } catch (e) {
@@ -113,6 +142,14 @@ function injectAssets() {
   const menuStyle = document.createElement('style');
   menuStyle.textContent = S.MENU_CSS;
   document.head.appendChild(menuStyle);
+}
+
+// 逐项开关热更新：托盘勾一下，主进程推全新开关表，这里就地应用（不重载、不打断正在进行的交互）
+if (window.petBridge && window.petBridge.onSwitches) {
+  window.petBridge.onSwitches((sw) => {
+    if (!sw || typeof sw !== 'object') return;
+    applySwitchesToSprites(sw);
+  });
 }
 
 // 显示器几何变化（改分辨率/缩放、插拔屏、旋转）：主进程重算后推来，渲染端就地重挂视口与边界。

@@ -1,7 +1,7 @@
 {
   "name": "yangbiao",
   "productName": "阳飙",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "阳飙 —— 一只住在桌面上的灰白翼狐。透明置顶、可拖拽甩动、自己走动、会碎碎念。独立运行，不依赖任何宿主。",
   "main": "app/main.js",
   "license": "MIT",
@@ -18,7 +18,7 @@
     "start": "electron .",
     "dev": "electron . --dev",
     "icon": "node tools/make-ico.js",
-    "pack": "electron-packager . yangbiao --platform=win32 --arch=x64 --out=dist --overwrite --icon=assets/icon.ico --asar --prune=true --app-version=0.2.1 --ignore=\"node_modules|dist[\\\\/]|\\.tmp|tools[\\\\/]ffmpeg\""
+    "pack": "electron-packager . yangbiao --platform=win32 --arch=x64 --out=dist --overwrite --icon=assets/icon.ico --asar --prune=true --app-version=0.2.2 --ignore=\"node_modules|dist[\\\\/]|\\.tmp|tools[\\\\/]ffmpeg\""
   },
   "devDependencies": {
     "electron": "^33.4.11",

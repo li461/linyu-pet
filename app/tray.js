@@ -11,6 +11,7 @@ const { Menu, Tray, nativeImage, shell } = require('electron');
 const path = require('node:path');
 
 const { SIZE_PRESETS, readState, writeState } = require('./settings');
+const { DEFS: SWITCH_DEFS, readSwitches } = require('./switches');
 
 /** @type {Tray | null} */
 let tray = null;
@@ -25,6 +26,7 @@ let tray = null;
  * @param {() => Electron.BrowserWindow[]} deps.petWindows 当前宠物窗口
  * @param {(size: number) => void} deps.onSizeChange
  * @param {(fixed: boolean) => void} deps.onFixedChange
+ * @param {(key: string, value: boolean) => object} deps.onSwitchChange 逐项开关：写盘 + 即时下发
  * @param {string} deps.configPath 用户配置文件路径
  */
 function createTray(deps) {
@@ -44,6 +46,7 @@ function createTray(deps) {
 function refresh(deps) {
   if (!tray || tray.isDestroyed()) return;
   const state = readState(deps.app);
+  const sw = readSwitches(deps.app);
   const windows = deps.petWindows().filter((w) => w && !w.isDestroyed());
   const visible = windows.some((w) => w.isVisible());
   const currentSize = Number(state.size) || 420;
@@ -76,6 +79,21 @@ function refresh(deps) {
         deps.onFixedChange(item.checked);
         refresh(deps);
       },
+    },
+    {
+      // 逐项开关：每一项独立、互不影响，点一下立刻生效（不重建窗口、不重载页面）
+      label: '功能开关',
+      submenu: SWITCH_DEFS.map((def) => ({
+        label: def.label,
+        type: 'checkbox',
+        checked: sw[def.key] !== false,
+        toolTip: def.hint,
+        click: (item) => {
+          const next = deps.onSwitchChange(def.key, item.checked);
+          refresh(deps);
+          if (next) console.log(`[tray] 开关 ${def.key} -> ${item.checked}`);
+        },
+      })),
     },
     {
       label: '开机自启',
