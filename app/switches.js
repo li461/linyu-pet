@@ -14,10 +14,13 @@
  * 语义（重要，避免误解）：
  *   · 开关只能**收紧**，不能放宽。配置里写了 `fixedEnabled: true`（永不走动）或
  *     `whisperEnabled: false` 的宠物，把「主动走动」「自动碎碎念」重新打开也不会走动/说话。
- *   · 开关是**全局**的（所有宠物共用一份），不按宠物分别设置。
+ *   · 开关**按宠物各自一份**：传 petId 读写的是这一只的覆盖值，不传则是"所有宠物的默认"。
+ *     阳飙可以到处走、会说话，凌宇可以安静站着——两者互不影响。
+ *     存储上，全局默认在 `state.switches`，每只的差异在 `state.petSettings[<id>].switches`，
+ *     读取时后者叠在前者之上（见 settings.readPetSettings）。
  */
 
-const { readState, writeState } = require('./settings');
+const { readState, writeState, readPetSettings, writePetSetting } = require('./settings');
 
 /**
  * 全部开关的定义。新增一项 = 在这张表里加一行，托盘菜单、渲染端、持久化都会自动带上，
@@ -53,11 +56,17 @@ function normalize(raw) {
 /**
  * 读当前开关。
  * @param {import('electron').App} app
+ * @param {string} [petId] 传了就取这只宠物的有效开关（全局默认 + 它自己的覆盖）
  * @returns {Record<string, boolean>}
  */
-function readSwitches(app) {
-  const state = readState(app);
-  return normalize(state && state.switches);
+function readSwitches(app, petId) {
+  if (!petId) {
+    const state = readState(app);
+    return normalize(state && state.switches);
+  }
+  // 每只的有效值：全局默认叠上它自己的覆盖（readPetSettings 已完成合并），再整形
+  const per = readPetSettings(app, petId);
+  return normalize(per && per.switches);
 }
 
 /**
@@ -65,25 +74,37 @@ function readSwitches(app) {
  * @param {import('electron').App} app
  * @param {string} key 必须是 DEFS 里的键，否则原样返回不改
  * @param {boolean} value
- * @returns {Record<string, boolean>} 写入后的完整开关表
+ * @param {string} [petId] 传了只改这一只；不传改全局默认（所有没被单独设置过的宠物跟着变）
+ * @returns {Record<string, boolean>} 写入后这只（或全局）的完整开关表
  */
-function setSwitch(app, key, value) {
-  if (!KEYS.includes(key)) return readSwitches(app);
-  const next = Object.assign({}, readSwitches(app), { [key]: value === true });
-  writeState(app, { switches: next });
-  return next;
+function setSwitch(app, key, value, petId) {
+  if (!KEYS.includes(key)) return readSwitches(app, petId);
+  if (!petId) {
+    const next = Object.assign({}, readSwitches(app), { [key]: value === true });
+    writeState(app, { switches: next });
+    return next;
+  }
+  writePetSetting(app, petId, { switches: { [key]: value === true } });
+  return readSwitches(app, petId);
 }
 
 /**
  * 批量写（例如"全部打开"）。
  * @param {import('electron').App} app
  * @param {Record<string, boolean>} patch
+ * @param {string} [petId] 传了只改这一只
  * @returns {Record<string, boolean>}
  */
-function setSwitches(app, patch) {
-  const next = normalize(Object.assign({}, readSwitches(app), patch));
-  writeState(app, { switches: next });
-  return next;
+function setSwitches(app, patch, petId) {
+  if (!petId) {
+    const next = normalize(Object.assign({}, readSwitches(app), patch));
+    writeState(app, { switches: next });
+    return next;
+  }
+  // 先整形再写：未知键不会漏进 state，缺失键保持这只当前值
+  const merged = normalize(Object.assign({}, readSwitches(app, petId), patch));
+  writePetSetting(app, petId, { switches: merged });
+  return merged;
 }
 
 module.exports = { DEFS, KEYS, DEFAULTS, normalize, readSwitches, setSwitch, setSwitches };

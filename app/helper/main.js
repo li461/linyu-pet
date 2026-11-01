@@ -275,6 +275,119 @@ if (BRIDGE) {
 /** 窗口表：petId -> BrowserWindow */
 const windows = new Map();
 
+/**
+ * 被隐藏的宠物 id 集合（运行期可见性，按宠物独立）。
+ *
+ * 为什么要在这里记一份、而不是每次都问 `win.isVisible()`：
+ * 窗口有多个 show 的兜底路径（ready-to-show / 加载完成 / 2.5s 保险），它们只看
+ * `isVisible()`。若不同时记住"用户是故意隐藏的"，那些兜底会在 hide 之后把窗口又打出来，
+ * 表现为"隐藏了过一会儿自己冒出来"。所以可见性是真值来源，窗口状态只是它的投影。
+ *
+ * 初值来自入口的 YANGBIAO_HIDDEN_PETS（启动前就隐藏的宠物，避免首帧闪一下）。
+ */
+const hiddenPets = new Set();
+
+/** 读入口注入的初始隐藏列表 */
+(function initHiddenPets() {
+  try {
+    const arr = JSON.parse(process.env.YANGBIAO_HIDDEN_PETS || '[]');
+    if (Array.isArray(arr)) for (const id of arr) if (id) hiddenPets.add(String(id));
+  } catch {
+    /* 坏值当作"全可见"：绝不能因为一个字段起不来 */
+  }
+})();
+
+/** 这只宠物此刻该不该被看见 */
+function petWanted(petId) {
+  return !hiddenPets.has(petId);
+}
+
+/** 按可见性显示窗口（所有 show 的兜底都必须走这里，不能直接 win.show()） */
+function showIfWanted(win, petId) {
+  if (!win || win.isDestroyed() || !petWanted(petId)) return;
+  win.show();
+}
+
+/**
+ * 设置一只宠物的可见性：窗口 hide/show + 通知渲染端停机/恢复。
+ *
+ * 只 hide 窗口是不够的：本包的窗口显式关掉了后台节流（`setBackgroundThrottling(false)`，
+ * 为了"被另一只遮挡时不掉帧"），所以隐藏之后视频解码与 rAF 照旧跑——用户看不见，
+ * 但 CPU/GPU 照吃。因此必须再发一条 `pet:visible`，让渲染端暂停视频与动画链。
+ *
+ * @param {string} petId
+ * @param {boolean} visible
+ * @returns {boolean} 生效后的期望值（窗口不存在时也返回目标值，调用方可据此写盘）
+ */
+function setPetVisible(petId, visible) {
+  const show = visible !== false;
+  if (!petId) return show;
+  if (show) hiddenPets.delete(petId);
+  else hiddenPets.add(petId);
+  const win = windows.get(petId);
+  if (win && !win.isDestroyed()) {
+    if (show) {
+      win.showInactive(); // 不抢焦点：从托盘叫回来不该把用户正在打的字打断
+      win.webContents.send('pet:visible', true);
+    } else {
+      win.webContents.send('pet:visible', false);
+      win.hide();
+    }
+  }
+  return petWanted(petId);
+}
+
+/** 当前可见性快照（托盘画勾选状态用） */
+function visibilityMap() {
+  const out = {};
+  for (const petId of windows.keys()) out[petId] = petWanted(petId);
+  return out;
+}
+
+/** 把"没被隐藏"的宠物显示出来（再次启动应用 / 第二实例时用；不推翻用户的隐藏意图） */
+function showVisiblePets() {
+  for (const [petId, win] of windows) {
+    if (!win.isDestroyed() && petWanted(petId)) win.showInactive();
+  }
+}
+
+/** 现有窗口的宠物 id 列表 */
+function petIds() {
+  return [...windows.keys()];
+}
+
+/** 按 petId 定向发一条 IPC（找不到窗口就静默跳过，不抛） */
+function sendToPet(petId, channel, payload) {
+  const win = windows.get(petId);
+  if (!win || win.isDestroyed()) return false;
+  win.webContents.send(channel, payload);
+  return true;
+}
+
+/**
+ * 只重载一只宠物的页面（改了它自己的大小/固定不动时用）。
+ *
+ * 为什么不用全局 reload：另一只可能正在拖拽、正在说话，重载会把它的交互打断——
+ * 而"改阳飙的大小"本来就和凌宇无关。重载后补一条可见性，藏着的那只继续藏着。
+ * @param {string} petId
+ * @returns {boolean}
+ */
+function reloadPet(petId) {
+  const win = windows.get(petId);
+  if (!win || win.isDestroyed()) return false;
+  win.webContents.reload();
+  setTimeout(() => {
+    const w = windows.get(petId);
+    if (w && !w.isDestroyed()) w.webContents.send('pet:visible', petWanted(petId));
+  }, 1000);
+  return true;
+}
+
+/** 隐藏了的宠物 id 列表（入口写盘用） */
+function hiddenList() {
+  return [...hiddenPets];
+}
+
 /** win.id -> 上一次**请求**的内容区矩形（"x,y,w,h"）：pet:set-bounds 的去重基准，见那里的注释 */
 const lastRequestedBounds = new Map();
 
@@ -440,7 +553,9 @@ function createPetWindows() {
       // 一开始就显示：`show:false` + `paintWhenInitiallyHidden:false` 会让渲染进程在被打出来之前
       // 一直处于冻结状态，实测打包版冷启动要多等 6~8 秒（开发态只有 0.6 秒）。透明窗口先显示
       // 不会露白底（backgroundColor 全透明），视频就绪后内容再出现。
-      show: true,
+      // 上次被隐藏的宠物例外：直接以隐藏态出生，否则会闪一下再消失（这里 paintWhenInitiallyHidden
+      // 是 true，所以 show:false 不会让渲染进程冻结，只是不上屏）。
+      show: petWanted(pet.id),
       backgroundColor: '#00000000',
       useContentSize: true,
       transparent: true,
@@ -481,13 +596,14 @@ function createPetWindows() {
     // forward:true 保证穿透期间 mousemove 仍转发进渲染端做命中判定。
     setWindowIgnore(win, true);
     win.once('ready-to-show', () => {
-      console.log('[yangbiao-helper] ready-to-show ' + pet.id);
-      win.show();
+      console.log('[yangbiao-helper] ready-to-show ' + pet.id + ' wanted=' + petWanted(pet.id));
+      showIfWanted(win, pet.id);
     });
     // 硬兜底：ready-to-show 与 did-finish-load 在打包（asar）环境下都可能不触发，
     // 两个都失效时窗口会永远隐藏——用户看到的就是"双击没反应"。到点无条件 show 一次。
+    // 但"用户主动隐藏"不算失效：只有该可见时才补，否则隐藏的宠物到点会自己冒出来。
     setTimeout(() => {
-      if (!win.isDestroyed() && !win.isVisible()) {
+      if (!win.isDestroyed() && !win.isVisible() && petWanted(pet.id)) {
         console.log('[yangbiao-helper] 兜底 show ' + pet.id + ' loading=' + win.webContents.isLoading() + ' url=' + win.webContents.getURL());
         win.show();
       }
@@ -517,7 +633,7 @@ function createPetWindows() {
     // 页面加载完成后强制兜底一次；zoomFactor 的设置在更早注册的 did-finish-load 里，顺序不受影响。
     win.webContents.once('did-finish-load', () => {
       setTimeout(() => {
-        if (!win.isDestroyed() && !win.isVisible()) win.show();
+        if (!win.isDestroyed() && !win.isVisible() && petWanted(pet.id)) win.show();
       }, 400);
     });
     // [#55 兜底交互] 上面的翻转链路只有「Electron forward 鼠标钩子 → 渲染端命中判定」一个入口，
@@ -561,6 +677,9 @@ function createPetWindows() {
           primaryIndex: String(geo.primaryIndex),
           // 上次运行的落点（{rx, ry} 比例，缺省 null = 回配置里的 corner）
           restore: JSON.stringify(restore[pet.id] || null),
+          // 本窗口此刻是否可见（起始值走 query 而不是等 IPC：隐藏态出生的宠物首帧就不该播动画，
+          // 否则"藏着的一只在后台空转解码"，而且 onVisible 注册之前的事件会丢）
+          visible: petWanted(pet.id) ? '1' : '0',
         },
       })
       .catch((error) => {
@@ -796,17 +915,30 @@ app.whenReady().then(() => {
 
   // 逐项功能开关：宠物右键菜单里勾选后从这里进（托盘的入口在 main.js，两边最终走同一个 app 事件）。
   // 只做"写盘 + 广播"，具体效果各模块自己收：宿主重排碎碎念定时器、渲染端 applySwitches。
+  // petId 由窗口反查，不信任渲染端传的 id：右键菜单改的永远是"这一只"，别的窗口不该被连带。
   ipcMain.on('pet:switch', (event, payload) => {
     const key = payload && typeof payload.key === 'string' ? payload.key : '';
     const value = !!(payload && payload.value === true);
     if (!switchesStore.KEYS.includes(key)) return;
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const petId = win ? [...windows.keys()].find((id) => windows.get(id) === win) || null : null;
     try {
-      const next = switchesStore.setSwitch(app, key, value);
-      // 统一出口：main.js 监听这个事件做 宿主同步 + 全窗口广播 + 托盘刷新
-      app.emit('yangbiao:switches', next);
+      const next = switchesStore.setSwitch(app, key, value, petId);
+      // 统一出口：main.js 监听这个事件做 宿主同步 + 定向推送 + 托盘刷新
+      app.emit('yangbiao:switches', { petId, switches: next });
     } catch (error) {
       console.error('[yangbiao-helper] 写开关失败：' + String((error && error.message) || error));
     }
+  });
+
+  // 宠物自己要求隐藏（右键「隐藏这只」）。这里**只发事件**：写盘、托盘刷新、宿主同步
+  // 全部由入口 main.js 的同一个监听器收口，这样托盘与右键不会出现两套行为。
+  ipcMain.on('pet:set-visible', (event, payload) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed()) return;
+    const petId = [...windows.keys()].find((id) => windows.get(id) === win);
+    if (!petId) return;
+    app.emit('yangbiao:visibility', { petId, visible: !!(payload && payload.visible === true) });
   });
 
   // 点击穿透翻转：renderer 在光标进/出身体命中区时上报；穿透期间仍保留 forward（mousemove 继续转发）。
@@ -1101,6 +1233,42 @@ app.whenReady().then(() => {
             '[yangbiao-helper] smoke interactive round-trip:',
             JSON.stringify({ interactiveIgnoring, passthroughIgnoring }),
           );
+          // 按宠物显隐 round-trip：本窗请求隐藏 → 窗口真的 hide + 渲染端真的停机（视频暂停）；
+          // 再请求显示 → 回来。这是"每只宠物显示开关独立"的机器可验证定义：
+          // 只要 hide 了但视频还在播，隐藏的那只就仍在后台烧 CPU。
+          const visBefore = first.isVisible();
+          await first.webContents.executeJavaScript('window.petBridge.setSelfVisible(false); true;');
+          await new Promise((r) => setTimeout(r, 500));
+          const visHidden = first.isVisible();
+          const renderHidden = await first.webContents.executeJavaScript(
+            '(function(){var s=window.__yangbiaoDebug||{};var v=[].slice.call(document.querySelectorAll("video"));' +
+              'return {windowVisible:s.windowVisible, paused:v.filter(function(x){return x.paused;}).length, videos:v.length};})()',
+          );
+          await first.webContents.executeJavaScript('window.petBridge.setSelfVisible(true); true;');
+          await new Promise((r) => setTimeout(r, 600));
+          const visBack = first.isVisible();
+          const renderBack = await first.webContents.executeJavaScript(
+            '(function(){var s=window.__yangbiaoDebug||{};var v=[].slice.call(document.querySelectorAll("video"));' +
+              'return {windowVisible:s.windowVisible, playing:v.filter(function(x){return !x.paused;}).length};})()',
+          );
+          console.log(
+            '[yangbiao-helper] smoke visibility round-trip:',
+            JSON.stringify({ visBefore, visHidden, renderHidden, visBack, renderBack }),
+          );
+          // 「全部隐藏/显示」（托盘顶部那一项）走的是同一条事件的 petId=null 分支：
+          // 逐只都要真的关掉，不能只关第一只——那是"分开开关"之前的老行为。
+          app.emit('yangbiao:visibility', { petId: null, visible: false });
+          await new Promise((r) => setTimeout(r, 450));
+          const allHidden = [...windows.keys()].map((id) => windows.get(id).isVisible());
+          app.emit('yangbiao:visibility', { petId: null, visible: true });
+          await new Promise((r) => setTimeout(r, 450));
+          const allShown = [...windows.keys()].map((id) => windows.get(id).isVisible());
+          console.log(
+            '[yangbiao-helper] smoke visibility-all round-trip:',
+            JSON.stringify({ ids: [...windows.keys()], allHidden, allShown }),
+          );
+          if (!first.isVisible()) first.showInactive(); // 截图前确保窗口可见（隐藏窗口 capturePage 是空的）
+          await new Promise((r) => setTimeout(r, 200));
           const image = await first.webContents.capturePage();
           writeFileSync(smokeOut, image.toPNG());
           console.log('[yangbiao-helper] smoke capture:', smokeOut);
@@ -1116,3 +1284,17 @@ app.whenReady().then(() => {
 app.on('window-all-closed', () => {
   app.quit();
 });
+
+// 出口：入口 main.js 需要按宠物控制显隐（托盘子菜单 / 第二实例唤醒）。
+// 窗口表是这里的私有状态（petId -> BrowserWindow），所以显隐必须由本模块执行，不能在外面按
+// BrowserWindow.getAllWindows() 无差别 show/hide——那会把用户隐藏的宠物一起弹出来。
+module.exports = {
+  setPetVisible,
+  visibilityMap,
+  hiddenList,
+  petWanted,
+  showVisiblePets,
+  petIds,
+  sendToPet,
+  reloadPet,
+};

@@ -91,6 +91,9 @@ class PetSprite {
     this.customPos = null; // 拖拽后的会话内位置（{rx, ry} 比例）；没有记录时回配置角落
     // 逐项功能开关（托盘控制）：缺省全开，boot 后由 renderer 用配置里的真值覆盖
     this.switches = {};
+    // 本窗口是否可见（按宠物独立）：隐藏态出生时首帧不起播，见 playOnce / setWindowVisible
+    this.windowVisible = BOOT_VISIBLE !== false;
+    window.__yangbiaoDebug.windowVisible = this.windowVisible;
     // 上次运行的落点（state.json 持久化 → 主进程 → URL query）：直接当成本次会话的初始位置，
     // 于是重开不再跳回角落。比例与分辨率无关，但显示器布局可能已经变了 → 夹回可见区，
     // 否则宠物会停在一块已经不存在的屏上（表现为"启动后看不见"）。
@@ -464,9 +467,65 @@ class PetSprite {
   }
 
   playOnce(name) {
+    // 本窗口被隐藏时一律不起播：主进程那边已经 hide 了，这里再跑只会白烧解码
+    // （本包的窗口关掉了后台节流）。恢复可见时 setWindowVisible(true) 会重新叫 playIdle。
+    if (this.windowVisible === false) return;
     this.anim = name;
     this.once = true;
     this.switchTo(name, true);
+  }
+
+  /**
+   * 本窗口显隐（初始值来自 query 的 BOOT_VISIBLE，运行期由主进程 `pet:visible` 推送）。
+   *
+   * 为什么渲染端也要跟着停：窗口 hide() 只是"不上屏"，本包的 webContents 显式关掉了后台节流
+   * （`setBackgroundThrottling(false)`，为了被另一只宠物遮挡时不掉帧），所以隐藏之后视频仍会
+   * 解码、rAF 仍会跑。只留一只的时候这很容易被忽略——明明看不见，CPU/GPU 照吃。
+   *
+   * 与「功能开关」的区别：那些是**全局行为**（说话/音效/拖拽），这个是**这一只是否在场**。
+   * 所以它不写进 switches 表，也不走 applySwitches——隐藏一只不该改变另一只的任何行为。
+   *
+   * @param {boolean} visible
+   * @returns {boolean} 生效后的值
+   */
+  setWindowVisible(visible) {
+    const show = visible !== false;
+    if (this.windowVisible === show) return this.windowVisible;
+    this.windowVisible = show;
+    const frontEl = this.front === 0 ? this.videoA : this.videoB;
+    if (!show) {
+      // 先收掉"正在进行"的东西：抛掷 rAF、漫游计时器、Q 弹、菜单。
+      // 这些都不会自己停，留着就是一个隐藏窗口在后台空转。
+      this.stopThrow();
+      this.stopMove();
+      this.stopSquash();
+      if (this.menuOpen) this.closeMenu();
+      // 落点存盘的防抖也别在隐藏时触发（位置没变，写一次纯属噪音）
+      if (this.posSaveTimer !== null) {
+        window.clearTimeout(this.posSaveTimer);
+        this.posSaveTimer = null;
+      }
+      // 暂停解码。不 clear src：恢复时接着用同一份已解码数据，避免又一次解码器重建
+      // （那正是日志里 ffmpeg_common 告警的来源）。
+      for (const v of [this.videoA, this.videoB]) {
+        if (!v) continue;
+        try {
+          v.pause();
+        } catch {
+          /* 未加载完时 pause 偶发抛错，忽略 */
+        }
+      }
+    } else {
+      // 恢复：前台那段接着播；还没加载过（隐藏态出生）就走正常待机链。
+      // 若前台是一段已经播完的一次性动画，play() 会立刻触发 ended → 正常回到待机。
+      if (frontEl && !frontEl.error && frontEl.readyState >= 2) {
+        frontEl.play().catch(() => {});
+      } else {
+        this.playIdle();
+      }
+    }
+    window.__yangbiaoDebug.windowVisible = show;
+    return show;
   }
 
   /**
@@ -511,6 +570,8 @@ class PetSprite {
 
   // 动画链（与浏览器 pickNext 语义一致，纯逻辑在 shared）
   playIdle() {
+    // 隐藏态不下注：随机链会挑动作、必要时还会起漫游，而这一只根本不在屏幕上
+    if (this.windowVisible === false) return;
     this.stopMove();
     const { animations, animationWeights } = { animations: this.animations, animationWeights: this.weights };
     const roll = Math.random();
@@ -1161,12 +1222,14 @@ class PetSprite {
     tools.push(
       { label: '说句话', action: 'whisper' },
       { label: '回到初始位置', action: 'home' },
+      // 按宠物显隐：只藏这一只，另一只照常。恢复点在托盘（「显示宠物」子菜单 +
+      // 单击托盘图标）——窗口藏起来之后就没法再右键了，这是刻意的单向设计。
+      { label: '隐藏这只', action: 'hide-self' },
       // 改配置文件后免去回设置页点保存：请宿主重启桌面 Helper（全部桌面宠物窗口按最新配置重建）。
       // 放在最后：它是"重新加载"这类维护动作，与上面几个宠物互动项语义不同。
       { label: '重载配置', action: 'reload' },
     );
-    const tree = tools.concat(S.buildMenuTree(this.animations));
-    // 功能开关：每项一个"开/关"叶节点，点一下就切换。真正落盘与下发在主进程，
+    const tree = tools.concat(S.buildMenuTree(this.animations));    // 功能开关：每项一个"开/关"叶节点，点一下就切换。真正落盘与下发在主进程，
     // 这里只发请求；本窗口随后会收到 pet:switches 广播并就地刷新自身行为。
     const sw = this.switches || {};
     tree.push({
@@ -1224,6 +1287,14 @@ class PetSprite {
     }
     if (leaf.action === 'home') {
       this.goHome(); // 停漫游/移动，清会话位置，回配置角落
+      return;
+    }
+    if (leaf.action === 'hide-self') {
+      // 只发请求：主进程负责 hide + 写盘 + 刷新托盘，并回推 pet:visible 让本窗停机。
+      // 隐藏后本窗收不到鼠标事件（已经不在屏幕上），所以恢复只能从托盘。
+      if (window.petBridge && window.petBridge.setSelfVisible) {
+        window.petBridge.setSelfVisible(false);
+      }
       return;
     }
     if (leaf.action === 'reload') {

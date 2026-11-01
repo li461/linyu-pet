@@ -116,6 +116,101 @@ function writePosition(app, petId, pos) {
 }
 
 /**
+ * 每只宠物是否显示（state.json 的 visibility 段）。
+ *
+ * 与「功能开关」是两件事，刻意分开存：功能开关是**全局行为**（说话/音效/拖拽…），
+ * 而显示是**按宠物**的（可以让两只同时在、也可以只留一只）。混成一张表会让"关阳飙的音效"
+ * 和"隐藏阳飙"看起来像同一类操作，实际语义完全不同。
+ *
+ * 编码选择：**只记录被隐藏的那几只**（`{lingyu: false}`），不写 `true`。
+ * 这样新加的宠物天然可见，不用在每处补默认值；删掉宠物时残留的键也不会误伤别人。
+ *
+ * @param {import('electron').App} app
+ * @param {string[]} [petIds] 已知宠物 id；给了就按它补默认值，不给就只回已记录的
+ * @returns {Record<string, boolean>} petId → 是否显示
+ */
+function readVisibility(app, petIds) {
+  const state = readState(app);
+  const raw = state && state.visibility;
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const ids = Array.isArray(petIds) && petIds.length ? petIds : Object.keys(src);
+  const out = {};
+  for (const id of ids) {
+    if (!id) continue;
+    out[id] = src[id] !== false;
+  }
+  return out;
+}
+
+/**
+ * 设置某只宠物的显示/隐藏。
+ * @param {import('electron').App} app
+ * @param {string} petId
+ * @param {boolean} visible
+ * @returns {object} 合并后的 state
+ */
+function setVisible(app, petId, visible) {
+  if (!petId) return readState(app);
+  const state = readState(app);
+  const vis = Object.assign({}, state.visibility && typeof state.visibility === 'object' ? state.visibility : {});
+  if (visible === false) vis[petId] = false;
+  else delete vis[petId]; // 恢复显示 = 删掉记录，不留 true 堆积
+  return writeState(app, { visibility: vis });
+}
+
+/**
+ * 每只宠物自己的运行期设置（state.json 的 `petSettings` 段）。
+ *
+ * 为什么要有这一层：两只宠物的需求完全可能不同——阳飙想让它到处走、会说话，
+ * 凌宇只想让它安静站着。所以「大小 / 固定不动 / 六项功能开关」都能按宠物覆盖，
+ * 没写的字段回落到全局默认（state.size / state.fixed / state.switches），
+ * 老用户的老 state 文件因此原样有效。
+ *
+ * 结构：`{ [petId]: { size?, fixed?, switches?: {...} } }`
+ * 只存"与全局不同"的字段，不复制整份，避免同一件事出现两个真相。
+ *
+ * @param {import('electron').App} app
+ * @param {string} petId
+ * @returns {{size: number, fixed: boolean, switches: Record<string, boolean>}}
+ */
+function readPetSettings(app, petId) {
+  const state = readState(app);
+  const all = state && state.petSettings && typeof state.petSettings === 'object' ? state.petSettings : {};
+  const mine = petId && all[petId] && typeof all[petId] === 'object' ? all[petId] : {};
+  const globalSwitches = state && state.switches && typeof state.switches === 'object' ? state.switches : {};
+  const mySwitches = mine.switches && typeof mine.switches === 'object' ? mine.switches : {};
+  const globalSize = Number(state && state.size) > 0 ? Number(state.size) : 0;
+  const mySize = Number(mine.size) > 0 ? Number(mine.size) : globalSize;
+  return {
+    // 0 = "没设过"：渲染端按配置里的 size 走，不会把宠物吹成 0
+    size: mySize,
+    fixed: typeof mine.fixed === 'boolean' ? mine.fixed : state && typeof state.fixed === 'boolean' ? state.fixed : false,
+    switches: Object.assign({}, globalSwitches, mySwitches),
+  };
+}
+
+/**
+ * 写一只宠物自己的设置（只合并传入的字段）。
+ * @param {import('electron').App} app
+ * @param {string} petId
+ * @param {{size?: number, fixed?: boolean, switches?: Record<string, boolean>}} patch
+ * @returns {object} 合并后的 state
+ */
+function writePetSetting(app, petId, patch) {
+  if (!petId) return readState(app);
+  const state = readState(app);
+  const all = Object.assign({}, state.petSettings && typeof state.petSettings === 'object' ? state.petSettings : {});
+  const mine = Object.assign({}, all[petId] && typeof all[petId] === 'object' ? all[petId] : {});
+  if (patch && Number(patch.size) > 0) mine.size = Number(patch.size);
+  if (patch && typeof patch.fixed === 'boolean') mine.fixed = patch.fixed;
+  if (patch && patch.switches && typeof patch.switches === 'object') {
+    mine.switches = Object.assign({}, mine.switches && typeof mine.switches === 'object' ? mine.switches : {}, patch.switches);
+  }
+  all[petId] = mine;
+  return writeState(app, { petSettings: all });
+}
+
+/**
  * overlay：把 state.json 里的偏好叠到宿主产出的成品配置上。
  * 只动 pet 上的两个字段——尺寸与"是否固定不动"，其余一律以配置文件为准。
  * 多宠物时**只作用于第一只**：托盘的大小档位是"主宠"的旋钮，第二只按配置里的 size 走，
@@ -125,10 +220,23 @@ function writePosition(app, petId, pos) {
  * @returns {object} 同一个 merged（就地改）
  */
 function applyStateOverlay(merged, state) {
-  const pet = merged && merged.main && Array.isArray(merged.main.pets) ? merged.main.pets[0] : null;
-  if (!pet) return merged;
-  if (Number(state.size) > 0) pet.size = Number(state.size);
-  if (typeof state.fixed === 'boolean') pet.fixedEnabled = state.fixed;
+  if (!merged || typeof merged !== 'object') return merged;
+  const all = state && state.petSettings && typeof state.petSettings === 'object' ? state.petSettings : {};
+  const primary = merged.main && Array.isArray(merged.main.pets) ? merged.main.pets[0] : null;
+  // 逐段（main + cast.*）逐只覆盖：每只只受自己的 petSettings 影响，互不串味。
+  // 全局的 state.size / state.fixed 仍只作用于**主宠**（第一只）——这是老行为，
+  // 否则给阳飙点一下"大"，旁边的凌宇也会被一起吹大。
+  for (const section of Object.values(merged)) {
+    if (!section || !Array.isArray(section.pets)) continue;
+    for (const pet of section.pets) {
+      if (!pet || !pet.id) continue;
+      const mine = all[pet.id] && typeof all[pet.id] === 'object' ? all[pet.id] : null;
+      if (mine && Number(mine.size) > 0) pet.size = Number(mine.size);
+      else if (pet === primary && Number(state.size) > 0) pet.size = Number(state.size);
+      if (mine && typeof mine.fixed === 'boolean') pet.fixedEnabled = mine.fixed;
+      else if (pet === primary && typeof state.fixed === 'boolean') pet.fixedEnabled = state.fixed;
+    }
+  }
   return merged;
 }
 
@@ -142,5 +250,9 @@ module.exports = {
   writeState,
   readPositions,
   writePosition,
+  readVisibility,
+  setVisible,
+  readPetSettings,
+  writePetSetting,
   applyStateOverlay,
 };

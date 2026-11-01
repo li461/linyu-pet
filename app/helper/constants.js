@@ -159,6 +159,13 @@ const RESTORE_POS = (() => {
   }
 })();
 
+/**
+ * 本窗口出生时是否可见（主进程经 query 注入）。
+ * 上次被隐藏的宠物会以隐藏态出生：这时首帧就不该播动画/起随机链，
+ * 否则"藏在后台的一只"照样解码视频吃 CPU。运行期变化走 pet:visible 事件。
+ */
+const BOOT_VISIBLE = params.get('visible') !== '0';
+
 // ---------- 全局状态 ----------
 const rootEl = document.getElementById('root');
 const errorEl = document.getElementById('pet-error');

@@ -66,4 +66,14 @@ contextBridge.exposeInMainWorld('petBridge', {
   setSwitch(key, value) {
     ipcRenderer.send('pet:switch', { key, value: !!value });
   },
+  // 按宠物显隐（与上面的「功能开关」不同：那个是全局行为，这个是这一只是否出现在桌面上）。
+  // 右键「隐藏这只」→ 主进程执行 hide + 写盘 + 刷新托盘；恢复只能从托盘（窗口藏了就点不到了）。
+  setSelfVisible(visible) {
+    ipcRenderer.send('pet:set-visible', { visible: !!visible });
+  },
+  // 主进程改了本窗显隐后通知渲染端：隐藏时暂停视频与动画链（隐藏窗口仍在全速解码，
+  // 因为本包关掉了后台节流），恢复时接着播。
+  onVisible(cb) {
+    ipcRenderer.on('pet:visible', (e, visible) => cb(!!visible));
+  },
 });

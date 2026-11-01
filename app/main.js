@@ -17,7 +17,9 @@ const path = require('node:path');
 const { app, BrowserWindow, dialog, screen } = require('electron');
 
 const { PetHost } = require('./host');
-const { ensureConfig, readState, readPositions, applyStateOverlay } = require('./settings');
+const {
+  ensureConfig, readState, readPositions, readVisibility, setVisible, readPetSettings, writePetSetting, applyStateOverlay,
+} = require('./settings');
 const switches = require('./switches');
 const trayApi = require('./tray');
 const { install: installLog } = require('./log');
@@ -36,6 +38,17 @@ const IS_DPI_PROBE =
 // （所有以脚本方式启动的 Electron 共用的公共目录）。名字用中文、路径用 ASCII，两边都要。
 app.setName('阳飙');
 app.setPath('userData', path.join(app.getPath('appData'), 'yangbiao'));
+
+// 测试/并行调试用：YANGBIAO_USER_DATA 指向另一个目录时，整套用户数据（配置、state、日志、
+// 单实例锁）都落到那里，于是可以和"正在运行的那一只"并存，互不抢锁、互不改状态。
+// 正常双击启动不会设这个变量，行为完全不变；普通用户也接触不到它。
+if (process.env.YANGBIAO_USER_DATA) {
+  try {
+    app.setPath('userData', path.resolve(process.env.YANGBIAO_USER_DATA));
+  } catch {
+    /* 路径非法时保持默认，不影响正常启动 */
+  }
+}
 
 if (IS_DPI_PROBE) {
   // 交给窗口层的探针分支：它读 screen.getPrimaryDisplay().scaleFactor 打印后自行退出
@@ -67,6 +80,8 @@ if (IS_DPI_PROBE) {
 function main() {
   /** @type {PetHost | null} */
   let host = null;
+  /** 窗口层模块（require 后拿到它的显隐 API：窗口表是它私有的，外面不能按窗口列表无差别开关） */
+  let helperApi = null;
   let quitting = false;
 
   const gotLock = app.requestSingleInstanceLock();
@@ -75,7 +90,9 @@ function main() {
     return;
   }
   app.on('second-instance', () => {
-    for (const win of petWindows()) if (!win.isDestroyed()) win.showInactive();
+    // 再双击一次 = "把宠物叫回来"。只叫回**没被显式隐藏**的那些：
+    // 隐藏是用户明确的意图，不该被一次误双击推翻（要全部恢复走托盘「全部显示」）。
+    if (helperApi && typeof helperApi.showVisiblePets === 'function') helperApi.showVisiblePets();
   });
 
   /** 当前所有宠物窗口 */
@@ -88,6 +105,14 @@ function main() {
     for (const win of petWindows()) {
       if (!win.isDestroyed()) win.webContents.reload();
     }
+    // reload 之后渲染端是从头 boot 的：它会把"页面加载完"当成一次开工，重新起待机链。
+    // 隐藏的那只必须再补一条可见性，否则它会在暗处空转解码（窗口本身仍是 hide 状态）。
+    setTimeout(() => {
+      if (!helperApi) return;
+      for (const [petId, shown] of Object.entries(helperApi.visibilityMap())) {
+        helperApi.setPetVisible(petId, shown);
+      }
+    }, 1200);
   }
 
   app.whenReady().then(async () => {
@@ -114,7 +139,7 @@ function main() {
       // 托盘改的尺寸/固定开关是 overlay：配置文件始终由用户掌握
       applyOverlay: (merged) => applyStateOverlay(merged, readState(app)),
       // 逐项开关：宿主每次生成配置时现读，托盘一改、重载一下就是新的
-      getSwitches: () => switches.readSwitches(app),
+      getSwitches: (petId) => switches.readSwitches(app, petId),
       onReload: () => reloadWindows(),
       log: (line) => console.log(line),
     });
@@ -138,61 +163,129 @@ function main() {
     process.env.YANGBIAO_PETS = JSON.stringify(pets.map((pet) => ({ id: pet.id, size: pet.size })));
     // 上次运行留下的落点（每只宠物一条 {rx, ry} 比例）：窗口层塞进 URL query，渲染端首帧就按它摆，
     // 不再每次都回角落。空对象 / 缺字段时渲染端自动退回配置里的 corner。
-    // 开关「记住位置」关掉时**整段不注入**——不是"注入了再忽略"，这样连首帧都不会被旧记录拽走。
+    // 「记住位置」开关**按宠物**：关掉的那只整条不注入——不是"注入了再忽略"，连首帧都不会被旧记录拽走。
     process.env.YANGBIAO_RESTORE = JSON.stringify(
-      switches.readSwitches(app).posMemory === false ? {} : readPositions(app),
+      Object.fromEntries(
+        Object.entries(readPositions(app)).filter(
+          ([petId]) => switches.readSwitches(app, petId).posMemory !== false,
+        ),
+      ),
     );
     process.env.YANGBIAO_CONFIG_URL = host.configUrl;
     process.env.YANGBIAO_HOST_PID = String(process.pid);
     process.env.YANGBIAO_SCALE = '1';
+    // 上次被隐藏的宠物：窗口层据此**以隐藏态出生**，不用等首帧再 hide（否则会闪一下）。
+    // 注意这里是"隐藏名单"而不是可见性表——不在名单里的宠物天然可见，新加宠物不必补配置。
+    process.env.YANGBIAO_HIDDEN_PETS = JSON.stringify(
+      Object.entries(readVisibility(app, pets.map((p) => p.id)))
+        .filter(([, shown]) => shown === false)
+        .map(([id]) => id),
+    );
     // 独立包没有 DSH 的 bridge 管道：渲染端直接走 HTTP 访问本地宿主
     delete process.env.YANGBIAO_BRIDGE;
     process.env.YANGBIAO_BRIDGE = '0';
 
     // 窗口层：注册 /state 轮询、窗口跟随、点击穿透、多屏几何、托盘外的全部交互
-    require('./helper/main.js');
+    helperApi = require('./helper/main.js');
+    // 宿主拿一份可见性：碎碎念不该排在看不见的宠物身上
+    if (helperApi && typeof helperApi.visibilityMap === 'function') {
+      host.setVisibility(helperApi.visibilityMap());
+    }
 
     // 托盘：依赖窗口层创建的窗口，所以放在 require 之后
     const trayDeps = {
       app,
       appRoot: APP_ROOT,
       configPath,
-      petWindows,
       onReload: () => reloadWindows(),
       onQuit: () => {
         quitting = true;
         app.quit();
       },
-      onSizeChange: () => {
-        host.reload();
-        reloadWindows();
-      },
-      onFixedChange: () => {
-        host.reload();
-        reloadWindows();
-      },
-      // 逐项开关：**不重建窗口、不重载页面**，只写盘 + 广播一份最新开关，
-      // 渲染端就地应用。这是"关掉一项不影响其他项"的关键——重载会打断其它正在进行的交互。
-      // 统一走 app 事件，托盘与右键菜单两条入口共用同一套下发逻辑。
-      onSwitchChange: (key, value) => {
-        const next = switches.setSwitch(app, key, value);
-        app.emit('yangbiao:switches', next);
+      // 逐项开关：**不重建窗口、不重载页面**，只写盘 + 定向广播，渲染端就地应用。
+      // 这是"关掉一项不影响其他项"的关键——重载会打断其它正在进行的交互。
+      // petId 为空 = 改全局默认（所有没单独设过的宠物跟着变）。
+      onSwitchChange: (key, value, petId) => {
+        const next = switches.setSwitch(app, key, value, petId || null);
+        app.emit('yangbiao:switches', { petId: petId || null, switches: next });
         return next;
       },
+      // 托盘要画每只宠物的子菜单：名称、当前大小、是否固定、开关表、是否可见
+      petList: () =>
+        pets.map((p) => {
+          const ps = readPetSettings(app, p.id);
+          return {
+            id: p.id,
+            name: p.name,
+            size: Number(ps.size) > 0 ? Number(ps.size) : Number(p.size) || 0,
+            fixed: ps.fixed === true,
+            switches: switches.readSwitches(app, p.id),
+            visible:
+              helperApi && typeof helperApi.visibilityMap === 'function'
+                ? helperApi.visibilityMap()[p.id] !== false
+                : true,
+          };
+        }),
+      // 每只的大小 / 固定不动：写进它自己的 petSettings，然后**只重载这一只**。
+      // 不能走 host.reload()——它内部会触发 onReload → 全量重载，把另一只正在进行的
+      // 拖拽/说话打断。改阳飙的大小本来就与凌宇无关。
+      onPetSize: (petId, size) => {
+        writePetSetting(app, petId, { size: Number(size) });
+        host.loadConfig();
+        if (helperApi && typeof helperApi.reloadPet === 'function') helperApi.reloadPet(petId);
+      },
+      onPetFixed: (petId, fixed) => {
+        writePetSetting(app, petId, { fixed: fixed === true });
+        host.loadConfig();
+        if (helperApi && typeof helperApi.reloadPet === 'function') helperApi.reloadPet(petId);
+      },
+      // 按宠物显隐（与上面的功能开关分开：那些是行为，这个只管"这一只在不在场"）。
+      // 两条入口（托盘逐只勾选 / 宠物右键「隐藏这只」）最终汇到同一个 app 事件，
+      // 由下面的监听器统一写盘 + 执行 + 同步宿主 + 刷托盘——只有一个出口，不会出现两套行为。
+      onPetVisibilityChange: (petId, visible) => app.emit('yangbiao:visibility', { petId, visible }),
+      onAllVisibilityChange: (visible) => app.emit('yangbiao:visibility', { petId: null, visible }),
     };
     trayApi.createTray(trayDeps);
     if (state.autoStart === true) trayApi.applyAutoStart(app, true);
 
     // 开关变更的唯一出口（托盘勾选 / 宠物右键菜单都会发这个事件）：
-    //   1) 宿主重排碎碎念定时器（关掉就不再冒泡）
-    //   2) 广播给所有窗口，渲染端就地应用
+    //   1) 宿主更新这一只（或全局）的开关快照 + 重排碎碎念
+    //   2) **定向**推给对应窗口（只推给这只；改全局时逐只推各自的有效值）
     //   3) 刷新托盘勾选状态
-    app.on('yangbiao:switches', (next) => {
-      if (host) host.setSwitches(next);
-      for (const win of petWindows()) {
-        if (win && !win.isDestroyed()) win.webContents.send('pet:switches', next);
+    app.on('yangbiao:switches', (payload) => {
+      const petId = payload && payload.petId ? String(payload.petId) : null;
+      const next = payload && payload.switches ? payload.switches : payload;
+      if (host) host.setSwitches(next, petId);
+      if (helperApi && typeof helperApi.sendToPet === 'function') {
+        if (petId) {
+          helperApi.sendToPet(petId, 'pet:switches', { petId, switches: next });
+        } else {
+          for (const id of helperApi.petIds()) {
+            helperApi.sendToPet(id, 'pet:switches', { petId: id, switches: switches.readSwitches(app, id) });
+          }
+        }
       }
       trayApi.refresh(trayDeps);
+    });
+
+    // 显隐的唯一出口（托盘逐只勾选 / 托盘「全部」 / 宠物右键「隐藏这只」都走这里）：
+    //   1) 写盘（只记"隐藏"，见 settings.setVisible）
+    //   2) 交窗口层 hide/show + 通知渲染端停机/恢复
+    //   3) 宿主更新可见性（不给看不见的宠物排碎碎念）
+    //   4) 刷托盘勾选
+    // 只动窗口可见性，**不重建窗口、不重载页面**：藏一只不会打断另一只正在进行的拖拽/对话。
+    app.on('yangbiao:visibility', (payload) => {
+      const visible = !!(payload && payload.visible === true);
+      const ids = payload && payload.petId ? [String(payload.petId)] : pets.map((p) => p.id);
+      for (const petId of ids) {
+        setVisible(app, petId, visible);
+        if (helperApi && typeof helperApi.setPetVisible === 'function') {
+          helperApi.setPetVisible(petId, visible);
+        }
+      }
+      if (host && helperApi) host.setVisibility(helperApi.visibilityMap());
+      trayApi.refresh(trayDeps);
+      console.log(`[yangbiao] 显隐 ${ids.join(',')} -> ${visible ? '显示' : '隐藏'}`);
     });
 
     // 排障：设置 YANGBIAO_DEBUG_WIN=1 时打印窗口几何与可见性

@@ -121,8 +121,10 @@ class PetHost {
     // 逐项开关的读取口：主进程传进来（读 state.json）；没传就当"全开"，
     // 这样 host 单独拿来跑测试时不会因为缺开关而静默失能
     this.getSwitches = typeof options.getSwitches === 'function' ? options.getSwitches : () => ({});
-    /** 托盘刚改过、还没落盘的开关快照（避免磁盘读写与菜单点击之间的竞态） */
+    /** 托盘刚改过、还没落盘的开关快照（避免磁盘读写与菜单点击之间的竞态）——全局那一份 */
     this.switchOverride = null;
+    /** 同样用途，但按宠物：petId -> 开关表 */
+    this.switchOverrideByPet = {};
     this.onReload = options.onReload || (() => {});
     this.log = options.log || ((line) => console.log(line));
 
@@ -137,6 +139,12 @@ class PetHost {
     this.assetDirs = { main: 'animation' };
     this.whisperTimer = null;
     this.whisperLast = '';
+    /**
+     * 运行期可见性快照（petId → 是否显示），由主进程推来（托盘勾选 / 右键隐藏）。
+     * 只用于一件事：**不给看不见的宠物排碎碎念**。空表 = 全部可见，行为与从前一致。
+     * @type {Record<string, boolean>}
+     */
+    this.visibility = {};
   }
 
   /** 服务基址（renderer 用它拼 BASE） */
@@ -152,9 +160,17 @@ class PetHost {
   /**
    * 当前生效的逐项开关（缺字段按"开"处理）。
    * 优先用内存快照：托盘点完立刻生效，不等磁盘；没有快照读主进程给的读取口。
+   * @param {string} [petId] 传了就返回这只宠物的有效开关（未单独设过 = 全局那一份）
    * @returns {Record<string, boolean>}
    */
-  currentSwitches() {
+  currentSwitches(petId) {
+    if (petId) {
+      const mine = this.switchOverrideByPet[petId];
+      if (mine && typeof mine === 'object') return mine;
+      // 读盘路径：主进程传进来的 getSwitches(petId) 已经合并了"全局默认 + 这只的覆盖"
+      const per = this.getSwitches(petId);
+      if (per && typeof per === 'object' && Object.keys(per).length > 0) return per;
+    }
     const raw = this.switchOverride || this.getSwitches() || {};
     return raw && typeof raw === 'object' ? raw : {};
   }
@@ -164,12 +180,34 @@ class PetHost {
    * 只做两件事：记住快照、重排碎碎念定时器——关掉就真的不再冒泡，
    * 不用等重启或重载配置。其余项的即时效果由渲染端负责（它收到 IPC 就地应用）。
    * @param {Record<string, boolean>} next
+   * @param {string} [petId] 传了表示只改这一只
    * @returns {Record<string, boolean>}
    */
-  setSwitches(next) {
-    this.switchOverride = next && typeof next === 'object' ? next : null;
+  setSwitches(next, petId) {
+    if (petId) this.switchOverrideByPet[petId] = next && typeof next === 'object' ? next : {};
+    else this.switchOverride = next && typeof next === 'object' ? next : null;
     this.scheduleWhisper();
-    return this.currentSwitches();
+    return this.currentSwitches(petId);
+  }
+
+  /**
+   * 更新可见性快照并重排碎碎念。
+   *
+   * 为什么碎碎念要管这个：气话是说到某只宠物身上的（`say(pet.id, ...)`），被隐藏的那只
+   * 收不到任何展示——定时器照跑就是纯粹的空转，而且会把台词浪费在看不见的宠物上。
+   * 全部隐藏时干脆不排下一次，恢复可见时再排。
+   *
+   * @param {Record<string, boolean>} map petId → 是否显示
+   */
+  setVisibility(map) {
+    this.visibility = map && typeof map === 'object' ? map : {};
+    this.scheduleWhisper();
+    return this.visibility;
+  }
+
+  /** 这只宠物此刻是否可见（没有记录 = 可见） */
+  isPetVisible(petId) {
+    return this.visibility[petId] !== false;
   }
 
   /** 当前宠物实例列表（拍平所有角色组，顺序 = 配置里 main → cast 的键顺序） */
@@ -307,6 +345,14 @@ class PetHost {
     this.assetDirs = assetDirs;
 
     this.config = this.applyOverlay(merged, cfg);
+    // 每只宠物自己那份开关（全局默认 + 它的覆盖）：渲染端启动时据此初始化这一只的行为，
+    // 运行期变化由主进程**按窗口定向**推送（两只互不影响）。
+    for (const section of Object.values(this.config)) {
+      if (!section || !Array.isArray(section.pets)) continue;
+      for (const pet of section.pets) {
+        if (pet && pet.id) pet.switches = this.currentSwitches(pet.id);
+      }
+    }
     this.whisperConfig = Object.assign(
       { enabled: true, minSec: 180, maxSec: 420, lines: [] },
       cfg.whisper && typeof cfg.whisper === 'object' ? cfg.whisper : {},
@@ -373,14 +419,20 @@ class PetHost {
     this.whisperTimer = null;
     const cfg = this.whisperConfig;
     if (!cfg || cfg.enabled === false) return;
-    // 逐项开关「自动碎碎念」：关掉就彻底不排下一次（手动右键「说句话」走 /whisper，
-    // 不经过这里，所以那条路径不受影响——这是刻意分开的）。
-    if (this.currentSwitches().whisper === false) return;
+    // 逐项开关「自动碎碎念」：按宠物各自判断——某只关掉，就不再把台词排到它身上；
+    // 两只都关掉时干脆不排下一次（手动右键「说句话」走 /whisper，不经过这里，所以那条路径不受影响）。
     const lines = Array.isArray(cfg.lines) ? cfg.lines.filter((l) => typeof l === 'string' && l.trim()) : [];
     if (lines.length === 0) return;
     // 多宠物：在**开启了碎碎念**的宠物里随机挑一只说话（原来恒取第一只，
     // 第二只就只能干站着）。只有一只时行为与从前完全一致。
-    const candidates = this.petsList.filter((p) => p && p.whisperEnabled !== false);
+    // 被隐藏的排除在外：它不在屏幕上，说了也没人看见，只是白排一次定时器。
+    const candidates = this.petsList.filter(
+      (p) =>
+        p &&
+        p.whisperEnabled !== false &&
+        this.isPetVisible(p.id) &&
+        this.currentSwitches(p.id).whisper !== false,
+    );
     if (candidates.length === 0) return;
     const pet = candidates[Math.floor(Math.random() * candidates.length)];
 

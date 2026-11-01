@@ -92,9 +92,6 @@ async function boot() {
   try {
     const cfg = await loadConfig();
     config = cfg;
-    switches = cfg.switches || {};
-    // 音效配置先落地：后面建 sprite 时点击/落地/碎碎念就能立刻发声（同时受开关「音效」约束）
-    applySoundSwitch(switches);
     hideError();
     const pets = cfg.pets.filter((p) => S.isDesktopVisible(p.display));
     if (pets.length === 0) {
@@ -109,6 +106,9 @@ async function boot() {
       scheduleReboot();
       return;
     }
+    // 开关是**按宠物**的：本窗口只吃自己这一份（宿主已把"全局默认 + 这只的覆盖"合并好），
+    // 另一只的开关无论如何都不会影响这里。缺字段回落到根部的全局那份。
+    switches = pet.switches || cfg.switches || {};
     for (const s of sprites) s.dispose();
     sprites = [new PetSprite(pet)];
     window.__yangbiaoDebug.configOk = true;
@@ -144,11 +144,25 @@ function injectAssets() {
   document.head.appendChild(menuStyle);
 }
 
-// 逐项开关热更新：托盘勾一下，主进程推全新开关表，这里就地应用（不重载、不打断正在进行的交互）
+// 逐项开关热更新：主进程改了哪只就只推给哪只（payload = {petId, switches}）。
+// 这里再按 petId 校一次——绝不把别人的开关套到自己身上。
 if (window.petBridge && window.petBridge.onSwitches) {
-  window.petBridge.onSwitches((sw) => {
+  window.petBridge.onSwitches((payload) => {
+    if (!payload || typeof payload !== 'object') return;
+    const toPet = payload.petId ? String(payload.petId) : null;
+    const mine = sprites[0] && sprites[0].pet ? String(sprites[0].pet.id) : null;
+    if (toPet && mine && toPet !== mine) return;
+    const sw = payload.switches;
     if (!sw || typeof sw !== 'object') return;
     applySwitchesToSprites(sw);
+  });
+}
+
+// 按宠物显隐（与上面的功能开关是两条独立通道）：隐藏时停机省 CPU，恢复时接着播。
+// 起始值在 query 里（BOOT_VISIBLE），所以隐藏态出生的窗口首帧就不会起播。
+if (window.petBridge && window.petBridge.onVisible) {
+  window.petBridge.onVisible((visible) => {
+    for (const s of sprites) s.setWindowVisible(visible);
   });
 }
 
