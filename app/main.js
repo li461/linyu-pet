@@ -1,0 +1,193 @@
+'use strict';
+/**
+ * 阳飙 · 独立桌宠 —— 应用入口。
+ *
+ * 它只做四件事，剩下的都交给 forked 来的窗口层（app/helper/main.js）：
+ *   1. 定名与用户目录（%APPDATA%\yangbiao：配置、state.json、DPI 缓存都在这）
+ *   2. 起本地宿主（app/host.js）—— 取代 DSH 的 WebServer，提供 config / 素材 / state
+ *   3. 用环境变量把"宠物清单 + 配置地址"交给窗口层，然后 require 它
+ *   4. 托盘菜单（显隐 / 大小 / 固定 / 自启 / 重载 / 退出）
+ *
+ * 和原版的进程结构严格一致：单进程 + 每只宠物一个透明小窗。没有 node 侧常驻轮询，
+ * 空闲时 CPU ≈ 0（只有渲染端的 rAF 和 1s 一次的 /state 拉取，都是本机回环）。
+ */
+
+const path = require('node:path');
+
+const { app, BrowserWindow, dialog } = require('electron');
+
+const { PetHost } = require('./host');
+const { ensureConfig, readState, applyStateOverlay } = require('./settings');
+const trayApi = require('./tray');
+const { install: installLog } = require('./log');
+
+/** 包根（开发态 = 仓库根；打包后 = asar 根） */
+const APP_ROOT = path.resolve(__dirname, '..');
+
+/** DPI 探针子进程：由窗口层在 ready 前 spawn，只打印主屏缩放就退出，不能走完整启动 */
+const IS_DPI_PROBE = process.argv.includes('--yangbiao-dpi-probe');
+
+// 必须在任何 getPath('userData') 之前定名：否则 Chromium profile 会落到 %APPDATA%\Electron
+// （所有以脚本方式启动的 Electron 共用的公共目录）。名字用中文、路径用 ASCII，两边都要。
+app.setName('阳飙');
+app.setPath('userData', path.join(app.getPath('appData'), 'yangbiao'));
+
+if (IS_DPI_PROBE) {
+  // 交给窗口层的探针分支：它读 screen.getPrimaryDisplay().scaleFactor 打印后自行退出
+  require('./helper/main.js');
+} else {
+  // 透明分层窗口在 Windows 的 DWM 硬件合成下有黑边/覆盖丢失的缺陷，改走软件合成。
+  // 同 appendSwitch 一样，这条也只能在 ready 前调用。
+  if (process.platform === 'win32') {
+    app.disableHardwareAcceleration();
+    process.env.YANGBIAO_GPU_DECIDED = '1';
+  }
+  // 主屏缩放决策必须赶在 ready 之前（appendSwitch 只在 ready 前有效）：
+  // 结果经环境变量交给窗口层，它据此算宠物尺寸补偿。
+  const dsf = require('./dpi').decide(app, app.getPath('userData'));
+  process.env.YANGBIAO_DSF_DECIDED = '1';
+  process.env.YANGBIAO_PRIMARY_SCALE = String(dsf.primary);
+  process.env.YANGBIAO_FORCED_SCALE = String(dsf.forced);
+  main();
+}
+
+function main() {
+  /** @type {PetHost | null} */
+  let host = null;
+  let quitting = false;
+
+  const gotLock = app.requestSingleInstanceLock();
+  if (!gotLock) {
+    app.quit();
+    return;
+  }
+  app.on('second-instance', () => {
+    for (const win of petWindows()) if (!win.isDestroyed()) win.showInactive();
+  });
+
+  /** 当前所有宠物窗口 */
+  function petWindows() {
+    return BrowserWindow.getAllWindows();
+  }
+
+  /** 重载全部宠物窗口（配置改动后由宿主 /reload 触发） */
+  function reloadWindows() {
+    for (const win of petWindows()) {
+      if (!win.isDestroyed()) win.webContents.reload();
+    }
+  }
+
+  app.whenReady().then(async () => {
+    // 打包后没有控制台：日志落 %APPDATA%\yangbiao\app.log，出问题先看它
+    installLog(app.getPath('userData'));
+    console.log('[yangbiao] 启动 ' + app.getVersion() + (app.isPackaged ? ' (packaged)' : ' (dev)') + ' uptime=' + Math.round(process.uptime() * 1000) + 'ms');
+
+    let configPath;
+    try {
+      configPath = ensureConfig(app, APP_ROOT);
+    } catch (error) {
+      dialog.showErrorBox('阳飙启动失败', `配置文件初始化失败：\n${error.message}`);
+      app.exit(1);
+      return;
+    }
+
+    const state = readState(app);
+
+    host = new PetHost({
+      configPath,
+      appRoot: APP_ROOT,
+      // 托盘改的尺寸/固定开关是 overlay：配置文件始终由用户掌握
+      applyOverlay: (merged) => applyStateOverlay(merged, readState(app)),
+      onReload: () => reloadWindows(),
+      log: (line) => console.log(line),
+    });
+
+    try {
+      await host.start(3080);
+    } catch (error) {
+      dialog.showErrorBox('阳飙启动失败', `本地服务起不来：\n${error.message}`);
+      app.exit(1);
+      return;
+    }
+
+    const pets = host.petsList;
+    if (pets.length === 0) {
+      dialog.showErrorBox('阳飙启动失败', `配置里没有宠物：\n${configPath}`);
+      app.exit(1);
+      return;
+    }
+
+    // 交给窗口层的三件东西：宠物清单、配置地址、宿主 PID（宿主没了窗口层会自己退）
+    process.env.YANGBIAO_PETS = JSON.stringify(pets.map((pet) => ({ id: pet.id, size: pet.size })));
+    process.env.YANGBIAO_CONFIG_URL = host.configUrl;
+    process.env.YANGBIAO_HOST_PID = String(process.pid);
+    process.env.YANGBIAO_SCALE = '1';
+    // 独立包没有 DSH 的 bridge 管道：渲染端直接走 HTTP 访问本地宿主
+    delete process.env.YANGBIAO_BRIDGE;
+    process.env.YANGBIAO_BRIDGE = '0';
+
+    // 窗口层：注册 /state 轮询、窗口跟随、点击穿透、多屏几何、托盘外的全部交互
+    require('./helper/main.js');
+
+    // 托盘：依赖窗口层创建的窗口，所以放在 require 之后
+    const trayDeps = {
+      app,
+      appRoot: APP_ROOT,
+      configPath,
+      petWindows,
+      onReload: () => reloadWindows(),
+      onQuit: () => {
+        quitting = true;
+        app.quit();
+      },
+      onSizeChange: () => {
+        host.reload();
+        reloadWindows();
+      },
+      onFixedChange: () => {
+        host.reload();
+        reloadWindows();
+      },
+    };
+    trayApi.createTray(trayDeps);
+    if (state.autoStart === true) trayApi.applyAutoStart(app, true);
+
+    // 排障：设置 YANGBIAO_DEBUG_WIN=1 时打印窗口几何与可见性
+    if (process.env.YANGBIAO_DEBUG_WIN === '1') {
+      setTimeout(() => {
+        for (const win of petWindows()) {
+          console.log('[debug] bounds=' + JSON.stringify(win.getBounds()) + ' content=' + JSON.stringify(win.getContentBounds()) +
+            ' visible=' + win.isVisible() + ' opacity=' + win.getOpacity() + ' show=' + win.isAlwaysOnTop() +
+            ' destroyed=' + win.isDestroyed());
+        }
+      }, 6000);
+    }
+
+    // 托盘菜单要跟着窗口显隐刷新：窗口 show/hide 之后补一拍
+    app.on('browser-window-focus', () => trayApi.refresh(trayDeps));
+    setInterval(() => {
+      if (!quitting) trayApi.refresh(trayDeps);
+    }, 8000).unref();
+
+    app.on('before-quit', () => {
+      quitting = true;
+      trayApi.destroyTray();
+      if (host) {
+        host.stop().catch(() => {});
+        host = null;
+      }
+    });
+  });
+
+  // 宠物窗口是唯一窗口：关掉就退出（隐藏请走托盘，不是关窗）
+  app.on('window-all-closed', () => {
+    if (!quitting) app.quit();
+  });
+
+  process.on('uncaughtException', (error) => {
+    console.error('[yangbiao] 未捕获异常：', error);
+  });
+  process.on('unhandledRejection', (reason) => {
+    console.error('[yangbiao] 未处理的 Promise 拒绝：', reason);
+  });
+}

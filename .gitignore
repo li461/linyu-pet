@@ -1,0 +1,20 @@
+# 依赖与构建产物
+node_modules/
+dist/
+release/
+.tmp/
+
+# 本机工具（ffmpeg 体积大且按平台不同，需要时自行放入）
+tools/ffmpeg.exe
+tools/ffmpeg
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 日志
+*.log
+npm-debug.log*

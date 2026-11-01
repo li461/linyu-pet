@@ -1,0 +1,461 @@
+'use strict';
+/**
+ * 本地宿主 —— 阳飙自己的一半。
+ *
+ * 为什么需要它：渲染端（app/helper 下的 sprite.js / events.js）只认三条通道 ——
+ *   GET  /yangbiao-7340/config             成品配置（合并完、字段填满）
+ *   GET  /yangbiao-7340/thumb/<根>/<名>.webm  动画素材
+ *   GET  /yangbiao-7340/state              统一状态（宠物说话 / 会话工作状态 / 点播动画）
+ * 在 DSH 里这三条由 DSH 的 WebServer 提供；阳飙从 DSH 分叉出来之后，改由本文件在
+ * 127.0.0.1 上自起一个 node:http 服务提供，于是不再需要任何宿主。
+ *
+ * 与原宿主的差别（有意为之，不是缺功能）：
+ *   · 余额 / 对话 / 系统通知：绑的是 DSH 的凭证、模型与会话，独立包里没有对应能力，
+ *     直接不提供（renderer 拿不到数据时保持静默，不会弹假数据）；
+ *   · 碎碎念：原来是宿主调模型生成，这里换成**本地台词池**——按周期间隔随机抽一句，
+ *     写进 `pets.<id>.say` 叶子，renderer 照旧弹气泡 + 播碎碎念动画。离线可用，零成本。
+ *
+ * 状态模型（与 renderer 的 S.fetchState 一一对应）：
+ *   { sections: { <名>: { counter, data } }, pets: { <id>: { say|counter, anim|... } } }
+ * 每个叶子写入时 counter 自增；renderer 只渲染 counter 变化过的叶子（首拉只记基线）。
+ */
+
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+
+const { parseJsonc } = require('./jsonc');
+
+/** 路由前缀（renderer 的 BASE 常量写死了它，改这里必须同步改 app/helper/constants.js） */
+const ROUTE_PREFIX = '/yangbiao-7340';
+
+/** 物理参数的兜底值：与 shared-core 的 DEFAULT_PHYSICS 同源（配置缺字段时用它） */
+const DEFAULT_PHYSICS = {
+  gravity: 1400,
+  restitution: 0.78,
+  groundFriction: 2.5,
+  ceilingBounce: true,
+  throwPower: 1,
+  petCollision: false,
+};
+
+const MIME = {
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.mp4': 'video/mp4',
+  '.png': 'image/png',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+};
+
+/**
+ * 起一个只监听回环地址的静态 + 状态服务。
+ *
+ * @param {object} options
+ * @param {string} options.configPath 用户配置文件（JSONC）
+ * @param {string} options.appRoot    包根（assets 在这下面）
+ * @param {(patch: object) => object} [options.applyOverlay] 运行期覆盖（托盘改大小等），在配置之上合一层
+ * @param {() => void} [options.onReload] 收到 POST /reload 后通知外层重建窗口
+ * @param {(line: string) => void} [options.log]
+ */
+class PetHost {
+  constructor(options) {
+    this.configPath = options.configPath;
+    this.appRoot = options.appRoot;
+    this.applyOverlay = options.applyOverlay || ((cfg) => cfg);
+    this.onReload = options.onReload || (() => {});
+    this.log = options.log || ((line) => console.log(line));
+
+    this.server = null;
+    this.port = 0;
+    /** @type {Record<string, {counter:number, data:unknown}>} */
+    this.sections = {};
+    /** @type {Record<string, Record<string, {counter:number, data:unknown}>>} */
+    this.pets = {};
+    this.config = null;
+    this.whisperTimer = null;
+    this.whisperLast = '';
+  }
+
+  /** 服务基址（renderer 用它拼 BASE） */
+  get origin() {
+    return `http://127.0.0.1:${this.port}`;
+  }
+
+  /** 供主进程/CONFIG_URL 用的完整 config 地址 */
+  get configUrl() {
+    return `${this.origin}${ROUTE_PREFIX}/config`;
+  }
+
+  /** 当前宠物实例列表（拍平后，只含 desktop/both） */
+  get petsList() {
+    const entry = this.config && this.config.main;
+    return entry && Array.isArray(entry.pets) ? entry.pets : [];
+  }
+
+  /**
+   * 启动服务。端口被占用时自动向后顺延（最多试 20 个），全失败才抛错。
+   * @param {number} preferredPort
+   */
+  async start(preferredPort = 3080) {
+    this.loadConfig();
+    for (let i = 0; i < 20; i += 1) {
+      const port = preferredPort + i;
+      try {
+        this.server = await this.listen(port);
+        this.port = port;
+        break;
+      } catch (error) {
+        if (error && error.code !== 'EADDRINUSE') throw error;
+      }
+    }
+    if (!this.server) throw new Error(`本地服务起不来：${preferredPort} 起 20 个端口都被占用`);
+    this.log(`[host] 监听 ${this.origin}${ROUTE_PREFIX}/`);
+    this.scheduleWhisper();
+    return this;
+  }
+
+  /**
+   * 在指定端口上建服务；监听成功才 resolve。
+   * @param {number} port
+   * @returns {Promise<import('node:http').Server>}
+   */
+  listen(port) {
+    return new Promise((resolve, reject) => {
+      const server = http.createServer((req, res) => {
+        this.handle(req, res).catch((error) => {
+          this.send(res, 500, { error: String((error && error.message) || error) });
+        });
+      });
+      server.once('error', reject);
+      server.listen(port, '127.0.0.1', () => {
+        server.removeListener('error', reject);
+        server.on('error', (error) => this.log(`[host] 服务错误：${error && error.message}`));
+        resolve(server);
+      });
+    });
+  }
+
+  /** 关服务与定时器 */
+  async stop() {
+    if (this.whisperTimer) clearTimeout(this.whisperTimer);
+    this.whisperTimer = null;
+    if (!this.server) return;
+    await new Promise((resolve) => this.server.close(() => resolve()));
+    this.server = null;
+  }
+
+  // ---------------------------------------------------------------- 配置
+
+  /**
+   * 读配置并规范成 renderer 认得的成品形状：
+   * `{ main: { pets[], animations, animationWeights, physics, confineToScreen, eventsRefreshSec } }`。
+   * flattenConfigPets 就按这层结构拍平，assetRoot 取键名（这里恒为 'main'）。
+   */
+  loadConfig() {
+    const raw = fs.readFileSync(this.configPath, 'utf8');
+    let cfg;
+    try {
+      cfg = parseJsonc(raw);
+    } catch (error) {
+      throw new Error(`配置文件解析失败（${this.configPath}）：${error.message}`);
+    }
+    if (!cfg || typeof cfg !== 'object') throw new Error(`配置文件内容不是对象：${this.configPath}`);
+
+    const petCfg = cfg.pet && typeof cfg.pet === 'object' ? cfg.pet : {};
+    const animations = cfg.animations && typeof cfg.animations === 'object' ? cfg.animations : {};
+    // renderer 的菜单/随机链会直接读 animations.moves.actions，缺了会抛错：这里补齐最小骨架
+    animations.moves =
+      animations.moves && Array.isArray(animations.moves.actions)
+        ? animations.moves
+        : { default: { minDist: 60, maxDist: 220, margin: 20, leadSec: 2, tailSec: 2 }, actions: [] };
+    if (!Array.isArray(animations.idle)) animations.idle = [];
+    if (!Array.isArray(animations.turn)) animations.turn = [];
+    if (!Array.isArray(animations.drag)) animations.drag = [];
+    if (!Array.isArray(animations.clicks)) animations.clicks = [];
+    if (!Array.isArray(animations.categories)) animations.categories = [];
+    animations.events = animations.events && typeof animations.events === 'object' ? animations.events : {};
+
+    const pet = {
+      id: String(petCfg.id || 'yangbiao'),
+      name: String(petCfg.name || '阳飙'),
+      size: Number(petCfg.size) > 0 ? Number(petCfg.size) : 420,
+      // 独立包没有余额/工作状态数据源：这两个开关恒为 false，避免菜单里出现点不开的项
+      balanceEnabled: false,
+      whisperEnabled: petCfg.whisperEnabled !== false,
+      workStatusEnabled: false,
+      fixedEnabled: petCfg.fixedEnabled === true,
+      display: 'desktop',
+      position:
+        petCfg.position && typeof petCfg.position === 'object'
+          ? petCfg.position
+          : { corner: 'bottom-right', marginX: 24, marginY: 100 },
+    };
+
+    const merged = {
+      main: {
+        pets: [pet],
+        animations,
+        animationWeights: cfg.animationWeights || { idle: 50, turn: 10, move: 20 },
+        physics: Object.assign({}, DEFAULT_PHYSICS, cfg.physics || {}),
+        confineToScreen: cfg.confineToScreen === true,
+        eventsRefreshSec: { whisper: Number(cfg.whisper && cfg.whisper.intervalSec) || 300 },
+      },
+    };
+
+    this.config = this.applyOverlay(merged, cfg);
+    this.whisperConfig = Object.assign(
+      { enabled: true, minSec: 180, maxSec: 420, lines: [] },
+      cfg.whisper && typeof cfg.whisper === 'object' ? cfg.whisper : {},
+    );
+    return this.config;
+  }
+
+  /** 重载配置：重读文件 + 通知外层重建窗口 */
+  reload() {
+    this.loadConfig();
+    this.scheduleWhisper();
+    this.onReload();
+    this.log('[host] 配置已重载');
+    return this.config;
+  }
+
+  // ---------------------------------------------------------------- 状态叶子
+
+  /**
+   * 写一个叶子（counter 自增）。
+   * @param {'sections'|'pets'} kind
+   * @param {string} petId sections 时传 '_'
+   * @param {string} name
+   * @param {unknown} data
+   */
+  writeLeaf(kind, petId, name, data) {
+    if (kind === 'sections') {
+      const prev = this.sections[name];
+      this.sections[name] = { counter: (prev ? prev.counter : 0) + 1, data };
+      return;
+    }
+    const bucket = this.pets[petId] || (this.pets[petId] = {});
+    const prev = bucket[name];
+    bucket[name] = { counter: (prev ? prev.counter : 0) + 1, data };
+  }
+
+  /**
+   * 让宠物说一句话（弹气泡 + 播碎碎念动画）。
+   * @param {string} petId
+   * @param {string} text
+   */
+  say(petId, text) {
+    if (!text) return;
+    this.writeLeaf('pets', petId, 'say', { text: String(text) });
+    this.log(`[host] ${petId} 说：${text}`);
+  }
+
+  /**
+   * 点播一个动画（等价于在右键菜单里点同名项）。
+   * @param {string} petId
+   * @param {string} name
+   */
+  playAnim(petId, name) {
+    if (!name) return;
+    this.writeLeaf('pets', petId, 'anim', { name: String(name) });
+    this.log(`[host] ${petId} 点播动画：${name}`);
+  }
+
+  // ---------------------------------------------------------------- 碎碎念
+
+  /** 排下一次碎碎念（随机间隔；关掉就不再排） */
+  scheduleWhisper() {
+    if (this.whisperTimer) clearTimeout(this.whisperTimer);
+    this.whisperTimer = null;
+    const cfg = this.whisperConfig;
+    if (!cfg || cfg.enabled === false) return;
+    const lines = Array.isArray(cfg.lines) ? cfg.lines.filter((l) => typeof l === 'string' && l.trim()) : [];
+    if (lines.length === 0) return;
+    const pet = this.petsList[0];
+    if (!pet || pet.whisperEnabled === false) return;
+
+    const min = Math.max(20, Number(cfg.minSec) || 180);
+    const max = Math.max(min, Number(cfg.maxSec) || 420);
+    const waitMs = (min + Math.random() * (max - min)) * 1000;
+    this.whisperTimer = setTimeout(() => {
+      this.whisperTimer = null;
+      this.say(pet.id, this.pickLine(lines));
+      this.scheduleWhisper();
+    }, waitMs);
+    // 别让定时器把进程钉住（窗口全关时 node 仍能退出）
+    if (this.whisperTimer.unref) this.whisperTimer.unref();
+  }
+
+  /**
+   * 抽一句台词（尽量不与上一句重复）。
+   * @param {string[]} lines
+   * @returns {string}
+   */
+  pickLine(lines) {
+    if (lines.length === 1) return lines[0];
+    let pick = lines[0];
+    for (let i = 0; i < 6; i += 1) {
+      pick = lines[Math.floor(Math.random() * lines.length)];
+      if (pick !== this.whisperLast) break;
+    }
+    this.whisperLast = pick;
+    return pick;
+  }
+
+  // ---------------------------------------------------------------- HTTP
+
+  /**
+   * 路由分发。
+   * @param {import('node:http').IncomingMessage} req
+   * @param {import('node:http').ServerResponse} res
+   */
+  async handle(req, res) {
+    const url = new URL(req.url || '/', this.origin);
+    const pathname = decodeURIComponent(url.pathname);
+
+    if (!pathname.startsWith(ROUTE_PREFIX)) {
+      return this.send(res, 404, { error: 'not found' });
+    }
+    const route = pathname.slice(ROUTE_PREFIX.length) || '/';
+    const method = (req.method || 'GET').toUpperCase();
+
+    if (route === '/config' && method === 'GET') {
+      return this.send(res, 200, this.config);
+    }
+    if (route === '/state' && method === 'GET') {
+      return this.send(res, 200, { sections: this.sections, pets: this.pets });
+    }
+    if (route === '/health' && method === 'GET') {
+      return this.send(res, 200, { ok: true, port: this.port, pets: this.petsList.map((p) => p.id) });
+    }
+    if (route === '/reload' && method === 'POST') {
+      try {
+        this.reload();
+        return this.send(res, 200, { ok: true });
+      } catch (error) {
+        return this.send(res, 500, { ok: false, error: String((error && error.message) || error) });
+      }
+    }
+    if (route === '/whisper' && method === 'POST') {
+      const petId = url.searchParams.get('pet') || (this.petsList[0] || {}).id;
+      const lines = (this.whisperConfig && Array.isArray(this.whisperConfig.lines) ? this.whisperConfig.lines : []).filter(
+        (l) => typeof l === 'string' && l.trim(),
+      );
+      if (!petId || lines.length === 0) return this.send(res, 200, { ok: false, reason: 'no-lines' });
+      this.say(petId, this.pickLine(lines));
+      return this.send(res, 200, { ok: true });
+    }
+    if (route === '/anim' && method === 'POST') {
+      const body = await this.readJson(req);
+      const petId = url.searchParams.get('pet') || body.pet || (this.petsList[0] || {}).id;
+      const name = body.name || body.label;
+      if (!petId || !name) return this.send(res, 400, { ok: false, error: '需要 pet 与 name' });
+      this.playAnim(petId, name);
+      return this.send(res, 200, { ok: true });
+    }
+    if (route.startsWith('/thumb/')) {
+      // /thumb/<素材根>/<动画名>.webm —— 素材根只用于区分实例，单宠包里所有根都指向同一目录
+      const rest = route.slice('/thumb/'.length);
+      const name = rest.slice(rest.indexOf('/') + 1);
+      return this.sendFile(req, res, path.join(this.appRoot, 'assets', 'animation'), name);
+    }
+    if (route.startsWith('/font/')) {
+      const name = route.slice('/font/'.length);
+      return this.sendFile(req, res, path.join(this.appRoot, 'assets', 'font'), name);
+    }
+    if (route.startsWith('/pic/')) {
+      const name = route.slice('/pic/'.length);
+      return this.sendFile(req, res, path.join(this.appRoot, 'assets', 'pic'), name);
+    }
+    // 余额 / 对话：独立包不提供（renderer 对这两条失败是静默的，不会弹错误）
+    return this.send(res, 404, { error: `no route: ${route}` });
+  }
+
+  /**
+   * 发 JSON。
+   * @param {import('node:http').ServerResponse} res
+   * @param {number} status
+   * @param {unknown} body
+   */
+  send(res, status, body) {
+    const text = JSON.stringify(body);
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'content-length': Buffer.byteLength(text),
+    });
+    res.end(text);
+  }
+
+  /**
+   * 发静态文件（视频支持 Range，Chromium 播视频会带 range 头）。
+   * @param {import('node:http').IncomingMessage} req
+   * @param {import('node:http').ServerResponse} res
+   * @param {string} dir
+   * @param {string} name 含扩展名的文件名（已 decodeURIComponent）
+   */
+  sendFile(req, res, dir, name) {
+    const safe = path.basename(name);
+    const file = path.join(dir, safe);
+    const ext = path.extname(safe).toLowerCase();
+    if (!MIME[ext]) return this.send(res, 403, { error: `unsupported type: ${ext}` });
+    fs.stat(file, (error, stat) => {
+      if (error || !stat.isFile()) return this.send(res, 404, { error: `missing asset: ${safe}` });
+      const type = MIME[ext];
+      const range = req.headers.range;
+      if (range) {
+        const m = /^bytes=(\d*)-(\d*)$/.exec(String(range));
+        if (m) {
+          let start = m[1] === '' ? stat.size - Number(m[2]) : Number(m[1]);
+          let end = m[1] !== '' && m[2] !== '' ? Number(m[2]) : stat.size - 1;
+          start = Math.max(0, Math.min(start, stat.size - 1));
+          end = Math.max(start, Math.min(end, stat.size - 1));
+          res.writeHead(206, {
+            'content-type': type,
+            'content-length': end - start + 1,
+            'content-range': `bytes ${start}-${end}/${stat.size}`,
+            'accept-ranges': 'bytes',
+            'cache-control': 'public, max-age=31536000, immutable',
+          });
+          fs.createReadStream(file, { start, end }).pipe(res);
+          return;
+        }
+      }
+      res.writeHead(200, {
+        'content-type': type,
+        'content-length': stat.size,
+        'accept-ranges': 'bytes',
+        'cache-control': 'public, max-age=31536000, immutable',
+      });
+      fs.createReadStream(file).pipe(res);
+    });
+  }
+
+  /**
+   * 读 JSON 请求体（空体给 {}）。
+   * @param {import('node:http').IncomingMessage} req
+   * @returns {Promise<Record<string, unknown>>}
+   */
+  readJson(req) {
+    return new Promise((resolve) => {
+      let data = '';
+      req.on('data', (chunk) => {
+        data += chunk;
+        if (data.length > 1e6) req.destroy();
+      });
+      req.on('end', () => {
+        if (!data) return resolve({});
+        try {
+          const parsed = JSON.parse(data);
+          resolve(parsed && typeof parsed === 'object' ? parsed : {});
+        } catch {
+          resolve({});
+        }
+      });
+      req.on('error', () => resolve({}));
+    });
+  }
+}
+
+module.exports = { PetHost, ROUTE_PREFIX, DEFAULT_PHYSICS };
