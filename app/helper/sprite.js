@@ -608,7 +608,15 @@ class PetSprite {
     const { animations } = { animations: this.animations };
     // 事件动画播完：回 idle（与 drag/clicks 同分支，不进随机链）；气泡由定时器自动消失，与动画解耦
     const isEvent = S.isEventAnim(animations.events, this.anim);
-    if (isEvent) {
+    // 兜底：如果"事件动画"其实也是 idle/turn/drag/clicks 池的成员（配置里 whisper 复用了待机素材），
+    // 那它本质是普通待机动画，不该走事件分支——否则会"播完→选回自己→重播"的死循环，
+    // 一旦 ended 链断了就永久卡在最后一帧（凌宇 0.2.4 就是这个：events.whisper 错绑了待机呼吸）。
+    const isAlsoRegular =
+      animations.idle.includes(this.anim) ||
+      animations.turn.includes(this.anim) ||
+      animations.drag.includes(this.anim) ||
+      animations.clicks.includes(this.anim);
+    if (isEvent && !isAlsoRegular) {
       // 工作状态多候选档位：播完一段自动轮换到下一候选（排除当前段，避免连抽），继续循环——
       // 长时间状态不单段重复（与浏览器 ended 护栏共用同一决策 nextWorkStatusAnim）。
       // 仅非终态档位轮换；终态（success/error）播完一次即结束，绝不轮换续播。单候选档位由
