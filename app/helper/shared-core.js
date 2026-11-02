@@ -53,7 +53,10 @@ const pickWeightedCategory = (categories, facing) => {
 	return eligible[eligible.length - 1];
 };
 const rollKind = (roll, w, opts) => {
-	const turn = opts?.fixed ? 0 : w.turn;
+	// fixed（不主动走动）只禁「移动」，不禁「转向/东张西望」——转头看两下本就是站原地的待机行为，
+	// 归零 turn 会让只有 idle+turn 素材的宠物（如凌宇）待机循环里永远抽不到 turn，只剩单段 idle，
+	// 表现为"播完不再动弹/不切换"。
+	const turn = w.turn;
 	const move = opts?.fixed ? 0 : w.move;
 	const topEnd = (w.idle + turn + move) / 100;
 	if (roll < w.idle / 100) return "idle";
