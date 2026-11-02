@@ -1,7 +1,7 @@
 {
   "name": "yangbiao",
   "productName": "阳飙",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "阳飙 —— 一只住在桌面上的灰白翼狐。透明置顶、可拖拽甩动、自己走动、会碎碎念。独立运行，不依赖任何宿主。",
   "main": "app/main.js",
   "license": "MIT",
