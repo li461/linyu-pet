@@ -132,25 +132,28 @@ PetSprite.prototype.showWhisper = function showWhisper(text, image) {
   // 放在动画池校验之前：即使这段配置坏了，声音也不该跟着哑掉。
   if (window.Sfx) window.Sfx.play('whisper');
   const pool = this.animations.events?.whisper;
-  if (!pool || pool.length === 0) {
-    console.error('[yangbiao] 配置缺少 animations.events.whisper，无法播放碎碎念动画');
-    return;
+  // 没有专属碎碎念动画（如凌宇这类素材不全的角色）→ 降级为"只弹气泡、不切动画"。
+  // 这里原本是直接 return，后果是连气泡都不弹，整只宠物看起来变成哑巴（0.2.7 的回归）。
+  // 说话是核心功能，动画只是附加效果，缺动画绝不该连话一起吞掉。
+  const hasAnim = Array.isArray(pool) && pool.length > 0;
+  if (!hasAnim) {
+    console.warn('[yangbiao] 未配置 animations.events.whisper：碎碎念只弹气泡，不切动画');
   }
   // 整池随机抽 1 槽（避开当前正播动画，避免连续重复）；槽位若为数组候选再档内随机（与浏览器一致）
-  const name = S.pickSlot(S.pick(pool, this.anim), this.anim);
+  const name = hasAnim ? S.pickSlot(S.pick(pool, this.anim), this.anim) : null;
   console.log(
     '[yangbiao] ' +
       new Date().toTimeString().slice(0, 8) +
       ' whisper pet=' +
       this.pet.id +
       ' -> [' +
-      name +
+      (name || '无专属动画') +
       '] 「' +
       text +
       '」' +
       (image ? ' [' + image + ']' : ''),
   );
-  this.stopMove();
+  if (name) this.stopMove();
   this.whisperOn = true;
   this.whisperView = S.whisperBubbleView({ ok: true, text, ts: 0 });
   this.whisperImage = typeof image === 'string' ? image : '';
@@ -161,7 +164,7 @@ PetSprite.prototype.showWhisper = function showWhisper(text, image) {
     this.whisperOn = false;
     this.renderBubble();
   }, BUBBLE_DURATION_MS);
-  this.playOnce(name);
+  if (name) this.playOnce(name);
 };
 
 // 余额展示（档位动画 + 气泡）：周期轮询与菜单点播共用同一展示路径，视觉/行为严格一致
