@@ -79,6 +79,9 @@ class PetSprite {
     this.dragFollowToken = 0;
     this.throwRef = null; // 抛掷 rAF handle
     this.throwToken = 0;
+    // 动画循环看门狗：交互/拖拽/抛掷期间如果一段 once 动画悄悄播完（ended 被 dragState.active 挡掉），
+    // 这里记一个「待恢复」标记，交互结束后强制回待机循环，杜绝"播完定格在最后一帧"的卡住。
+    this.pendingResumeIdle = false;
     this.space = null; // 抛掷空间（逐屏 AABB）缓存；显示器变化时由 relayout() 置空重建
     // Q 弹挤压（点击回应 / 抛掷落地）：rAF + 待压标记（等新动画成为前台再压，压新首帧）
     this.squashRef = null;
@@ -604,7 +607,13 @@ class PetSprite {
   }
 
   handleEnded() {
-    if (this.dragState.active) return;
+    // 拖拽/抛掷仍在进行：此刻不能切动画（会打断跟手/飞行），但要把「该回待机」记下来，
+    // 等 onPointerUp / startThrow 落定后再强制恢复——否则这段 once 动画播完就定格卡住。
+    if (this.dragState.active || this.throwRef !== null) {
+      this.pendingResumeIdle = true;
+      return;
+    }
+    this.pendingResumeIdle = false;
     const { animations } = { animations: this.animations };
     // 事件动画播完：回 idle（与 drag/clicks 同分支，不进随机链）；气泡由定时器自动消失，与动画解耦
     const isEvent = S.isEventAnim(animations.events, this.anim);
@@ -654,6 +663,22 @@ class PetSprite {
       return;
     }
     this.playIdle();
+  }
+
+  // 动画循环看门狗：交互/抛掷结束后，把动画无条件拉回待机循环。
+  // 供 onPointerUp（拖拽松手）与 startThrow（抛掷落地）调用——无论此刻前台是哪段、是否已播完，
+  // 都保证回到「待机随机链」这个稳定的循环起点，杜绝拖拽/抛掷后定格卡住。
+  resumeIdleAfterInteraction() {
+    if (this.windowVisible === false) return;
+    this.pendingResumeIdle = false;
+    // workStatus 非终态优先恢复状态档位循环（与 handleEnded 语义一致）
+    if (this.resumeWorkStatusAnim()) return;
+    if (this.animations.idle.length) {
+      this.playOnce(S.pick(this.animations.idle, this.anim));
+    } else if (this.anim) {
+      // idle 池为空（极少数配置）：至少把当前动画重播一遍，避免彻底停帧
+      this.playOnce(this.anim);
+    }
   }
 
   // 互动/事件动画播完后恢复 workStatus 档位循环：非终态 → 按当前状态档位重选动画（多候选档内
@@ -884,6 +909,9 @@ class PetSprite {
         this.customPos = { rx: (this.pos.x + this.halfW) / VIEW.w, ry: (this.pos.y + this.halfH) / VIEW.h };
         this.schedulePosSave(); // 落定 = 该记的位置（拖拽/抛掷的中间态不记）
         window.__yangbiaoDebug.lastDragRelease = { x: this.pos.x, y: this.pos.y };
+        // 落定后强制回待机循环：飞行期间前台可能还是那段 once=true 的拖拽/待机动画，
+        // 播完后（pendingResumeIdle 置位）没有代码会再拉起它——这里补上，杜绝"甩出去落地后卡住"。
+        this.resumeIdleAfterInteraction();
         return;
       }
       this.throwRef = requestAnimationFrame(step);
@@ -1066,12 +1094,10 @@ class PetSprite {
           yUp: e.screenY,
         };
       }
-      // 拖拽松手：workStatus 非终态时恢复状态循环，否则回 idle（与浏览器 handlePointerUp 一致）
-      // 修复：旧实现 switchTo(idle,false)（loop=true，ended 永不触发）→ 随机链永远回不来，
-      // 永远卡在同一段待机动画；改为 playOnce（once=true）播一遍 → ended → handleEnded → playIdle 随机链
-      if (!this.resumeWorkStatusAnim()) {
-        if (this.animations.idle.length) this.playOnce(S.pick(this.animations.idle, this.anim));
-      }
+      // 拖拽松手：workStatus 非终态时恢复状态循环，否则回 idle（与浏览器 handlePointerUp 一致）。
+      // 改为走看门狗 resumeIdleAfterInteraction()：无论拖拽动画是否已播完、pendingResumeIdle 是否
+      // 被置位，都无条件回到待机循环，杜绝拖拽后定格卡住。
+      this.resumeIdleAfterInteraction();
       // 释放位置 = 弹簧跟随后的实际包围盒左上角（this.pos 实时；不是指针目标——
       // 跟手滞后时落点跟随宠物实际位置，与浏览器 boxPx 同语义）
       const px = this.pos.x;
