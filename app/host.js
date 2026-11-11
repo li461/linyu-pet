@@ -139,6 +139,8 @@ class PetHost {
     this.assetDirs = { main: 'animation' };
     this.whisperTimer = null;
     this.whisperLast = '';
+    /** 每只宠物各自记住上一句，避免"跨角色去重"把不同台词池搅在一起 */
+    this.whisperLastByPet = {};
     /**
      * 运行期可见性快照（petId → 是否显示），由主进程推来（托盘勾选 / 右键隐藏）。
      * 只用于一件事：**不给看不见的宠物排碎碎念**。空表 = 全部可见，行为与从前一致。
@@ -421,27 +423,29 @@ class PetHost {
     if (!cfg || cfg.enabled === false) return;
     // 逐项开关「自动碎碎念」：按宠物各自判断——某只关掉，就不再把台词排到它身上；
     // 两只都关掉时干脆不排下一次（手动右键「说句话」走 /whisper，不经过这里，所以那条路径不受影响）。
-    const lines = Array.isArray(cfg.lines) ? cfg.lines.filter((l) => typeof l === 'string' && l.trim()) : [];
-    if (lines.length === 0) return;
-    // 多宠物：在**开启了碎碎念**的宠物里随机挑一只说话（原来恒取第一只，
+    // 多宠物：在**开启了碎碎念且有台词**的宠物里随机挑一只说话（原来恒取第一只，
     // 第二只就只能干站着）。只有一只时行为与从前完全一致。
     // 被隐藏的排除在外：它不在屏幕上，说了也没人看见，只是白排一次定时器。
+    // 台词按角色分流：whisper.linesByPet[pet.id] 优先，没配的角色回落全局 lines。
+    // 三只外观性格不同，共用一套会串味（云逸不该说"我翅膀今天有点痒"）。
     const candidates = this.petsList.filter(
       (p) =>
         p &&
         p.whisperEnabled !== false &&
         this.isPetVisible(p.id) &&
-        this.currentSwitches(p.id).whisper !== false,
+        this.currentSwitches(p.id).whisper !== false &&
+        this.linesFor(p.id).length > 0,
     );
     if (candidates.length === 0) return;
     const pet = candidates[Math.floor(Math.random() * candidates.length)];
+    const lines = this.linesFor(pet.id);
 
     const min = Math.max(20, Number(cfg.minSec) || 180);
     const max = Math.max(min, Number(cfg.maxSec) || 420);
     const waitMs = (min + Math.random() * (max - min)) * 1000;
     this.whisperTimer = setTimeout(() => {
       this.whisperTimer = null;
-      this.say(pet.id, this.pickLine(lines));
+      this.say(pet.id, this.pickLine(lines, pet.id));
       this.scheduleWhisper();
     }, waitMs);
     // 别让定时器把进程钉住（窗口全关时 node 仍能退出）
@@ -449,17 +453,33 @@ class PetHost {
   }
 
   /**
-   * 抽一句台词（尽量不与上一句重复）。
+   * 取某只宠物的台词池：优先 whisper.linesByPet[petId]，没配就回落全局 lines。
+   * @param {string} petId
+   * @returns {string[]}
+   */
+  linesFor(petId) {
+    const cfg = this.whisperConfig || {};
+    const own = cfg.linesByPet && cfg.linesByPet[petId];
+    const pool = Array.isArray(own) && own.length ? own : cfg.lines;
+    return (Array.isArray(pool) ? pool : []).filter((l) => typeof l === 'string' && l.trim());
+  }
+
+  /**
+   * 抽一句台词（尽量不与这只宠物上一句重复）。
    * @param {string[]} lines
+   * @param {string} [petId] 传了就按角色分别去重
    * @returns {string}
    */
-  pickLine(lines) {
+  pickLine(lines, petId) {
     if (lines.length === 1) return lines[0];
+    const key = petId || '_';
+    const last = this.whisperLastByPet[key] || this.whisperLast || '';
     let pick = lines[0];
     for (let i = 0; i < 6; i += 1) {
       pick = lines[Math.floor(Math.random() * lines.length)];
-      if (pick !== this.whisperLast) break;
+      if (pick !== last) break;
     }
+    this.whisperLastByPet[key] = pick;
     this.whisperLast = pick;
     return pick;
   }
@@ -500,11 +520,9 @@ class PetHost {
     }
     if (route === '/whisper' && method === 'POST') {
       const petId = url.searchParams.get('pet') || (this.petsList[0] || {}).id;
-      const lines = (this.whisperConfig && Array.isArray(this.whisperConfig.lines) ? this.whisperConfig.lines : []).filter(
-        (l) => typeof l === 'string' && l.trim(),
-      );
+      const lines = this.linesFor(petId);
       if (!petId || lines.length === 0) return this.send(res, 200, { ok: false, reason: 'no-lines' });
-      this.say(petId, this.pickLine(lines));
+      this.say(petId, this.pickLine(lines, petId));
       return this.send(res, 200, { ok: true });
     }
     if (route === '/anim' && method === 'POST') {
