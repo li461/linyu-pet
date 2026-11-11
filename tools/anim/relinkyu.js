@@ -30,7 +30,7 @@
  * 两种模式最后都做「颜色外扩 + 透明区压黑」：把角色边缘色写进相邻透明
  * 像素（只改 RGB、绝不动 alpha），杜绝色度渗色与白色残影。
  *
- * 【编码】libvpx-vp9 / yuva420p / crf 18 / auto-alt-ref 0 / lag-in-frames 0。
+ * 【编码】libvpx-vp9 / yuva420p / crf 18 / auto-alt-ref 0 / lag-in-frames 0 / g 8（关键帧密集，循环边界友好）。
  * 不加 `-metadata alpha_mode`（会覆盖 ffmpeg 自动检测，反而丢标记）。
  *
  * 【用法】
@@ -41,6 +41,7 @@
  *   node tools/anim/relinkyu.js <原素材.webm> <输出.webm> --mode=alpha
  *
  * 可调参数：--key-radius=62 --erode=1 --green=1 --bleed=2 --crf=18
+ *           --wipe        源视频左上角带「AI生成」平台角标时加，抠像前抹黑该角落
  *
  * 【依赖】tools/ffmpeg.exe、node_modules/electron、node。
  * 【注意】Chromium 导出用固定临时目录，多段必须串行，不要并发跑。
@@ -63,12 +64,14 @@ const RGB_BYTES = N * 3, RGBA_BYTES = N * 4, FPS = 24;
 
 function parseArgs(argv) {
   const o = {
-    mode: 'key', loop: false, keyRadius: 62, erode: 1, green: 1, bleed: 2, crf: 18,
-    positional: [],
+    mode: 'key', loop: 'none', keyRadius: 62, erode: 1, green: 1, bleed: 2, crf: 18,
+    wipe: false, positional: [],
   };
   for (const a of argv) {
     if (a.startsWith('--mode=')) o.mode = a.slice(7);
-    else if (a === '--loop') o.loop = true;
+    else if (a === '--loop') o.loop = 'pingpong';
+    else if (a.startsWith('--loop=')) o.loop = a.slice(7);
+    else if (a === '--wipe') o.wipe = true;
     else if (a.startsWith('--key-radius=')) o.keyRadius = Number(a.slice(13));
     else if (a.startsWith('--erode=')) o.erode = Number(a.slice(8));
     else if (a.startsWith('--green=')) o.green = Number(a.slice(8));
@@ -85,6 +88,21 @@ function parseArgs(argv) {
 }
 
 // ------------------------------------------------------- 共用像素工具
+
+/**
+ * 抹掉 AI 视频平台打在左上角的「AI生成」角标（--wipe）。
+ * 角标是浅灰色，连通域 flood fill 从四边的近黑区出发时绕不过它，
+ * 会被留成前景，最终在桌面上显示成一个灰白小标签。
+ * 源视频缩放到 640x360 后角标约在 x=4..50, y=4..22，这里留足余量；
+ * 角色始终居中，抹这个角落不会碰到角色。
+ */
+function wipeCorner(rgb) {
+  const X = 76, Y = 32;
+  for (let y = 0; y < Y; y++) {
+    const off = y * W * 3;
+    rgb.fill(0, off, off + X * 3);
+  }
+}
 
 /** 黄绿/灰绿描边色：角色本体青绿(b高)、金黄围脖(r>g)、蓝色(b>g)都不命中 */
 function isOutlineColor(r, g, b) {
@@ -335,6 +353,42 @@ contextBridge.exposeInMainWorld('probe', {
 
 // ------------------------------------------------------- 主流程
 
+// ------------------------------------------------------- 循环构造
+// 用不透明面积衡量身体大小（呼吸起伏更稳），用于自动找呼吸顶点/底点
+function totalAlpha(buf) {
+  let s = 0;
+  for (let i = 3; i < buf.length; i += 4) s += buf[i];
+  return s / 255;
+}
+
+/**
+ * 构造输出帧序列。
+ *  - 'pingpong'：前 60 帧正放 + 倒放（旧逻辑，往返无缝，但会把源里已有的
+ *    一次呼吸再镜像一次 → 双呼吸，看着像“倒放”，不自然）。
+ *  - 'breath'（推荐待机）：自动找呼吸顶点(top=身体最大/放松膨胀态)与底点
+ *    (bottom=身体最小/收缩态)，输出 [top..bottom]+[bottom..top]。
+ *    首尾都是放松态，整段是“呼气→吸气”的**单次**呼吸，循环自然。
+ *  - 'none'：不循环，原样输出全部帧。
+ */
+function buildLoop(frames, mode) {
+  if (mode !== 'breath') {
+    const k = Math.min(60, frames.length);
+    const order = [...Array(k).keys(), ...[...Array(k).keys()].reverse()];
+    return order.map((i) => frames[i]);
+  }
+  const T = frames.length;
+  const area = frames.map(totalAlpha);
+  let bottom = 0;
+  for (let i = 1; i < T; i++) if (area[i] < area[bottom]) bottom = i;
+  let top = 0;
+  for (let i = 0; i <= bottom; i++) if (area[i] > area[top]) top = i;
+  const fwd = [];
+  for (let i = top; i <= bottom; i++) fwd.push(frames[i]);
+  const rev = [];
+  for (let i = bottom - 1; i >= top; i--) rev.push(frames[i]);
+  return [...fwd, ...rev];
+}
+
 function main() {
   const o = parseArgs(process.argv.slice(2));
   const [src, outWebm] = o.positional;
@@ -354,26 +408,39 @@ function main() {
     if (total < 1) throw new Error('源帧数为 0');
     const inBuf = fs.readFileSync(srcRaw);
 
-    const take = o.loop ? Math.min(60, total) : total;
+    const loopMode = o.loop === 'breath' ? 'breath' : (o.loop === 'pingpong' ? 'pingpong' : 'none');
+    const take = loopMode === 'pingpong' ? Math.min(60, total) : total;
     const frames = [];
     for (let f = 0; f < take; f++) {
       const slice = Buffer.from(inBuf.subarray(f * bytesPerFrame, (f + 1) * bytesPerFrame));
+      if (o.mode === 'key' && o.wipe) wipeCorner(slice);
       frames.push(o.mode === 'alpha' ? alphaFrame(slice, o) : keyFrame(slice, o));
     }
-    // 往返循环：0..59 + 59..0，首尾同一帧，循环无缝
-    const order = o.loop ? [...frames.keys(), ...[...frames.keys()].reverse()] : [...frames.keys()];
+    const outFrames = loopMode === 'none' ? frames : buildLoop(frames, loopMode);
     const outRaw = path.join(tmp, 'out.rgba');
     const fd = fs.openSync(outRaw, 'w');
-    for (const i of order) fs.writeSync(fd, frames[i]);
+    for (const fr of outFrames) fs.writeSync(fd, fr);
     fs.closeSync(fd);
 
     execFileSync(FF, ['-y', '-v', 'quiet', '-f', 'rawvideo', '-pix_fmt', 'rgba',
       '-s', `${W}x${H}`, '-r', String(FPS), '-i', outRaw, '-an',
-      '-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-auto-alt-ref', '0',
+      '-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-auto-alt-ref', '0', '-g', '8', '-keyint_min', '8',
       '-lag-in-frames', '0', '-crf', String(o.crf), '-b:v', '0', outWebm], { stdio: 'pipe' });
 
-    const a = stat(frames[0]), z = stat(frames[frames.length - 1]);
-    console.log(`[relinkyu] ${path.basename(outWebm)} mode=${o.mode} loop=${o.loop} 源帧=${total} 输出帧=${order.length} 大小=${(fs.statSync(outWebm).size / 1024).toFixed(0)}KB`);
+    // breath 模式自检：输出只应出现「单次呼吸」（1 个面积峰值）
+    if (loopMode === 'breath') {
+      const area = frames.map(totalAlpha);
+      const wf = outFrames.map(totalAlpha);
+      const mx = Math.max(...wf), mn = Math.min(...wf);
+      let peaks = 0;
+      for (let i = 1; i < wf.length - 1; i++) {
+        if (wf[i] > wf[i - 1] && wf[i] >= wf[i + 1] && wf[i] > mn + 0.5 * (mx - mn)) peaks++;
+      }
+      console.log(`  [breath] 源顶/底帧 area top=${area.indexOf(Math.max(...area))} bottom=${area.indexOf(Math.min(...area))} 输出=${outFrames.length}帧 呼吸峰值数=${peaks}(应=1)`);
+    }
+
+    const a = stat(outFrames[0]), z = stat(outFrames[outFrames.length - 1]);
+    console.log(`[relinkyu] ${path.basename(outWebm)} mode=${o.mode} loop=${o.loop} 源帧=${total} 输出帧=${outFrames.length} 大小=${(fs.statSync(outWebm).size / 1024).toFixed(0)}KB`);
     console.log(`  首帧 内洞=${a.inner} 白洞=${a.white} 暗洞=${a.dark} 绿点=${a.visGreen} 透明白=${a.transWhite} 实心=${a.opaque} 眉毛=${a.brow}`);
     console.log(`  末帧 内洞=${z.inner} 白洞=${z.white} 暗洞=${z.dark} 绿点=${z.visGreen} 透明白=${z.transWhite} 实心=${z.opaque} 眉毛=${z.brow}`);
   } finally {
