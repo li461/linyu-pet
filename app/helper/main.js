@@ -626,6 +626,9 @@ function createPetWindows() {
     });
     win.webContents.on('render-process-gone', (_e, details) => {
       console.error('[yangbiao-helper] 渲染进程退出 ' + JSON.stringify(details));
+      // 通知异常监控模块（由入口 main.js 监听）：渲染进程崩溃 = 这只宠物不再响应，需提醒用户
+      const petId = [...windows.keys()].find((id) => windows.get(id) === win);
+      if (petId) app.emit('yangbiao:renderer-gone', petId);
     });
     // [#55 兜底显示] paintWhenInitiallyHidden:false 时渲染器可能不产出首帧，ready-to-show 便永不触发
     // （Electron 文档原文：ready-to-show "will never fire if you use paintWhenInitiallyHidden: false"），
@@ -956,6 +959,14 @@ app.whenReady().then(() => {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win || win.isDestroyed()) return;
     inputBusy.set(win.id, !!busy);
+  });
+
+  // 健康监控心跳：渲染端每 3s 经 petBridge.heartbeat 上报一次"我还活着"，这里转成 app 事件
+  // 交给入口 main.js 里的 HealthMonitor（health monitor 在入口实例化，跨模块用 app 事件解耦，
+  // 与 render-process-gone → yangbiao:renderer-gone 同源、同构）。绝不在此做任何下载/安装。
+  ipcMain.on('pet:heartbeat', (event, payload) => {
+    const petId = payload && typeof payload.petId === 'string' ? payload.petId : '';
+    app.emit('yangbiao:heartbeat', petId);
   });
 
   // 右键菜单「打开网站」：交给**系统默认浏览器**打开（等效于网页里 Ctrl+点击链接新标签页），

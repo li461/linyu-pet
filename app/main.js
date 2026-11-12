@@ -192,6 +192,50 @@ function main() {
       host.setVisibility(helperApi.visibilityMap());
     }
 
+    // ---------- 智能化模块（透明 / 可选 / 应用层；红线：不挂内核钩子、不静默安装第三方软件） ----------
+    // 1) 场景感知（默认关闭，开启时屏角显示「👁 观察中」角标）：周期观察屏幕 → 本地启发式/可选视觉模型 →
+    //    宠物气泡+音效碎碎念（默认不出本机；仅当用户在配置里显式填写 vision.endpoint + 自己的 key 才联网）。
+    // 2) 后台异常响应（透明版）：持续监控桌宠自身健康（渲染端心跳 / 渲染进程崩溃 / 主进程内存），
+    //    异常时弹窗提醒并给「去官网自己看」的入口 —— **绝不自动下载/静默安装任何软件**。
+    // 3) 资源优化（应用层）：周期清自己的会话缓存、尽力 GC、清理自身过期临时文件/旧日志 —— 不碰系统级资源。
+    const { SceneWatcher } = require('./scene-watcher');
+    const { HealthMonitor } = require('./health-monitor');
+    const { startResourceOptimizer } = require('./resource-optimizer');
+
+    /** 退订所有后台模块（退出前调用，避免弹窗/轮询打到已销毁的窗口） */
+    function stopSmartModules() {
+      try { sceneWatcher.stop(); } catch {}
+      try { healthMonitor.stop(); } catch {}
+      try { if (typeof stopOptimizer === 'function') stopOptimizer(); } catch {}
+    }
+
+    const sceneWatcher = new SceneWatcher({
+      app,
+      helperApi,
+      configPath,
+      readSwitches: (a, petId) => switches.readSwitches(a, petId),
+    });
+    sceneWatcher.start();
+
+    const healthMonitor = new HealthMonitor({
+      app,
+      helperApi,
+      configPath,
+      isQuitting: () => quitting,
+    });
+    healthMonitor.start();
+
+    const stopOptimizer = startResourceOptimizer(app);
+
+    // 心跳来自渲染端（每 3s 一次）→ 作为「还活着」的证据喂给健康监控
+    app.on('yangbiao:heartbeat', (petId) => {
+      try { healthMonitor.recordBeat(petId); } catch {}
+    });
+    // 渲染进程崩溃/退出 → 健康监控弹窗提醒（绝不静默处理）
+    app.on('yangbiao:renderer-gone', (petId) => {
+      try { healthMonitor.reportGone(petId); } catch {}
+    });
+
     // 托盘：依赖窗口层创建的窗口，所以放在 require 之后
     const trayDeps = {
       app,
@@ -307,6 +351,8 @@ function main() {
 
     app.on('before-quit', () => {
       quitting = true;
+      // 先停后台智能模块：退订轮询/心跳监听，避免退出过程中再弹窗或访问已销毁窗口
+      try { stopSmartModules(); } catch {}
       trayApi.destroyTray();
       if (host) {
         host.stop().catch(() => {});

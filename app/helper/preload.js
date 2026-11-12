@@ -76,4 +76,12 @@ contextBridge.exposeInMainWorld('petBridge', {
   onVisible(cb) {
     ipcRenderer.on('pet:visible', (e, visible) => cb(!!visible));
   },
+  // 场景感知：主进程把分析出的一句台词发下来，渲染端据此让宠物气泡+音效说出来
+  onSceneSay(cb) {
+    ipcRenderer.on('pet:scene-say', (e, payload) => cb(payload));
+  },
+  // 健康监控心跳：渲染端周期性上报"我还活着"，主进程据此判定卡死
+  heartbeat(petId) {
+    ipcRenderer.send('pet:heartbeat', { petId: String(petId || '') });
+  },
 });

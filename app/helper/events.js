@@ -304,4 +304,45 @@ function startLoops() {
     setTimeout(() => void stateLoop(), 1000);
   };
   void stateLoop();
+
+  // 健康监控心跳：每 3s 上报一次"我还活着"，主进程据此判定卡死/崩溃（见 health-monitor.js）
+  const hb = setInterval(() => {
+    const id = sprites[0] && sprites[0].pet ? sprites[0].pet.id : null;
+    if (id && window.petBridge && window.petBridge.heartbeat) window.petBridge.heartbeat(id);
+  }, 3000);
+  if (hb.unref) hb.unref();
+}
+
+/**
+ * 场景感知台词落地：主进程把分析出的一句发下来，复用碎碎念通道（气泡 + 合成音）。
+ * speak=true 时再用浏览器 TTS 念出来（可选，默认关，见配置 smart.scene.speak）。
+ * @param {{text?: string, speak?: boolean}} payload
+ */
+function showSceneLine(payload) {
+  const text = payload && typeof payload.text === 'string' ? payload.text.trim() : '';
+  if (!text) return;
+  for (const s of sprites) {
+    if (s && typeof s.showWhisper === 'function') s.showWhisper(text, '');
+  }
+  if (payload && payload.speak === true) speakText(text);
+}
+
+/** 浏览器 TTS（可选配音；环境不支持或出错都静默跳过，绝不抛） */
+function speakText(text) {
+  try {
+    if (!window.speechSynthesis) return;
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = 'zh-CN';
+    u.rate = 1;
+    u.pitch = 1;
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(u);
+  } catch {
+    /* 不支持 TTS 就不念 */
+  }
+}
+
+// 场景台词通道（与 onSwitches / onVisible 同一个挂载点，模块加载即注册一次）
+if (window.petBridge && window.petBridge.onSceneSay) {
+  window.petBridge.onSceneSay((payload) => showSceneLine(payload));
 }
