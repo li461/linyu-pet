@@ -17,6 +17,9 @@ const { parseJsonc } = require('./jsonc');
 
 const DEFAULT_HEALTH = {
   enabled: true,
+  // true = 完全静默：检测到异常也不弹窗（仅当 YANGBIAO_VERBOSE=1 时写内部日志）。
+  // 默认 false：保留上一轮确定的「透明提醒」行为。要彻底无感就设为 true。
+  silent: false,
   // 超过这个时间没有心跳 → 判定卡死（渲染端每 3s 发一次心跳）
   hangTimeoutMs: 15000,
   // 主进程工作集内存超过此值（MB）→ 提醒可能存在泄漏
@@ -123,6 +126,8 @@ class HealthMonitor {
 
   /** 弹窗（带冷却）。绝不自动下载/安装——只提供"去官网自己看"的入口。 */
   alert(title, detail, key) {
+    // 静默模式：不弹窗、不打扰用户（owner 排障可开 YANGBIAO_VERBOSE=1）。
+    if (this.cfg.silent === true) return;
     const now = Date.now();
     if (this.cooldownUntil[key] && now < this.cooldownUntil[key]) return;
     this.cooldownUntil[key] = now + Number(this.cfg.cooldownMs || 600000);

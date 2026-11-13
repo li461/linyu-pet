@@ -213,7 +213,126 @@ check('smart.scene.mode=heuristic', realCfg.smart.scene.mode === 'heuristic');
 check('smart.health.openToolUrl 指向 360 官网', realCfg.smart.health.openToolUrl === 'https://www.360.cn/');
 check('smart.health.cooldownMs=600000', realCfg.smart.health.cooldownMs === 600000);
 
+// ---- 4b) health-monitor: silent 开关 ----
+section('4b) health-monitor.silent 开关');
+// 注意：check() 内部会重新 loadConfig（从配置文件覆盖 this.cfg），所以 silent 必须写在配置里才生效
+const cfgPathSilent = path.join(tmp, 'user-silent.config.jsonc');
+fs.writeFileSync(cfgPathSilent, `{ "smart": { "health": { "enabled": true, "silent": true, "hangTimeoutMs": 15000 } } }`);
+const hmSilent = new HealthMonitor({
+  app: {},
+  helperApi: { visibilityMap: () => ({ pet1: true }), petIds: () => ['pet1'] },
+  configPath: cfgPathSilent,
+  isQuitting: () => false,
+});
+hmSilent.loadConfig();
+hmSilent.lastBeat['pet1'] = Date.now() - 20000;
+dialogCalls.length = 0;
+hmSilent.check();
+check('silent=true 时不弹窗', dialogCalls.length === 0);
+// 默认（配置不写 silent）→ 保留透明提醒
+dialogCalls.length = 0;
+const hmDef = new HealthMonitor({
+  app: {},
+  helperApi: { visibilityMap: () => ({ pet1: true }), petIds: () => ['pet1'] },
+  configPath: cfgPath,
+  isQuitting: () => false,
+});
+hmDef.loadConfig();
+hmDef.lastBeat['pet1'] = Date.now() - 20000;
+hmDef.check();
+check('silent=false（默认）时仍弹窗（保留透明提醒）', dialogCalls.length === 1 && /卡死/.test(dialogCalls[0].message || ''));
+
+// ---- 6) memory-optimizer ----
+(async () => {
+section('6) memory-optimizer 行为');
+const { MemoryOptimizer } = require('../app/memory-optimizer');
+const memCfgPath = path.join(tmp, 'mem.config.jsonc');
+fs.writeFileSync(memCfgPath, `{ "smart": { "memory": { "enabled": true, "warnMb": 500, "intervalMs": 60000 } } }`);
+const mo = new MemoryOptimizer({ app: {}, configPath: memCfgPath });
+const mcfg = mo.loadConfig();
+check('memory.loadConfig 合并 warnMb=500', mcfg.warnMb === 500);
+check('memory.loadConfig 默认 enabled=true', mcfg.enabled === true);
+check('memory.loadConfig 默认 forceGc=true', mcfg.forceGc === true);
+check('memory.loadConfig 默认 clearCache=true', mcfg.clearCache === true);
+
+// getProcessMemoryInfo 不存在 → tick 静默返回不抛错
+const origMem = process.getProcessMemoryInfo;
+process.getProcessMemoryInfo = undefined;
+let moTickOk = true;
+try { await mo.tick(); } catch { moTickOk = false; }
+check('getProcessMemoryInfo 缺失 → tick 不抛错', moTickOk);
+process.getProcessMemoryInfo = origMem;
+
+// 超阈值 → 触发 trimNow（global.gc 被调用）；未超阈值 → 不触发
+const origGc = global.gc;
+let gcCalls = 0;
+global.gc = function () { gcCalls += 1; };
+mo.lastTrimAt = 0;
+process.getProcessMemoryInfo = () => Promise.resolve({ workingSetSize: 500 * 1048576 }); // 500MB > 500? 等于阈值不触发；用 600
+process.getProcessMemoryInfo = () => Promise.resolve({ workingSetSize: 600 * 1048576 });
+gcCalls = 0;
+try { await mo.tick(); } catch {}
+check('超阈值(600MB) → 触发 GC', gcCalls > 0);
+process.getProcessMemoryInfo = () => Promise.resolve({ workingSetSize: 100 * 1048576 }); // 100MB < 500
+gcCalls = 0;
+try { await mo.tick(); } catch {}
+check('未超阈值(100MB) → 不触发 GC', gcCalls === 0);
+if (origGc === undefined) { delete global.gc; } else { global.gc = origGc; }
+process.getProcessMemoryInfo = origMem;
+
+let moStartOk = true;
+try { mo.start(); mo.stop(); } catch (e) { moStartOk = false; console.log('  mo start/stop error: ' + e); }
+check('MemoryOptimizer start/stop 不抛错', moStartOk);
+
+// ---- 7) disk-cleanup：白名单 + 清理规则 ----
+section('7) disk-cleanup 路径白名单与清理规则');
+const { DiskCleanup, isSafe } = require('../app/disk-cleanup');
+const dud = fs.mkdtempSync(path.join(os.tmpdir(), 'yb-disk-'));
+const home = os.homedir();
+check('isSafe 拒绝系统目录 C:\\Windows', isSafe('C:\\Windows', [dud]) === false);
+check('isSafe 拒绝用户文档目录', isSafe(path.join(home, 'Documents'), [dud]) === false);
+check('isSafe 拒绝根目录外路径', isSafe('C:\\somewhere-else', [dud]) === false);
+check('isSafe 接受白名单内路径', isSafe(path.join(dud, 'sub'), [dud]) === true);
+
+// 在 userData 里放过期/新鲜临时文件与旋转日志，跑一轮 tick
+fs.writeFileSync(path.join(dud, 'fresh.tmp'), 'x');
+writeOld(path.join(dud, 'stale.tmp'), 10);
+fs.writeFileSync(path.join(dud, 'app.log.1'), 'x');
+fs.writeFileSync(path.join(dud, 'app.log.2'), 'x');
+fs.writeFileSync(path.join(dud, 'app.log.5'), 'x'); // >2 份，应删
+fs.mkdirSync(path.join(dud, 'Cache'), { recursive: true });
+writeOld(path.join(dud, 'Cache', 'old.tmp'), 10);
+fs.writeFileSync(path.join(dud, 'Cache', 'keep.bin'), 'x'); // 非临时文件，不删
+
+const dc = new DiskCleanup({ app: {}, configPath: memCfgPath, userDataDir: dud });
+dc.loadConfig();
+let dcTickOk = true;
+try { await dc.tick(); } catch (e) { dcTickOk = false; console.log('  dc tick error: ' + e); }
+const dexists = (p) => fs.existsSync(path.join(dud, p));
+check('disk-cleanup.tick 不抛错', dcTickOk);
+check('过期 .tmp 被删 (stale.tmp)', !dexists('stale.tmp'));
+check('新鲜 .tmp 保留 (fresh.tmp)', dexists('fresh.tmp'));
+check('旋转日志只留 2 份：app.log.5 被删', !dexists('app.log.5'));
+check('app.log.1 / app.log.2 保留', dexists('app.log.1') && dexists('app.log.2'));
+check('缓存子目录过期 .tmp 被清 (Cache/old.tmp)', !dexists(path.join('Cache', 'old.tmp')));
+check('缓存子目录非临时文件不受影响 (Cache/keep.bin)', dexists(path.join('Cache', 'keep.bin')));
+
+let dcStartOk = true;
+try { dc.start(); dc.stop(); } catch (e) { dcStartOk = false; console.log('  dc start/stop error: ' + e); }
+check('DiskCleanup start/stop 不抛错', dcStartOk);
+// 该临时目录不是真实 userData，但测试用完即清
+try { fs.rmSync(dud, { recursive: true, force: true }); } catch {}
+
+// ---- 8) config 新增段解析 ----
+section('8) config 新增 smart.memory / smart.disk 解析');
+const rc2 = parseJsonc(fs.readFileSync(path.resolve(__dirname, '..', 'config', 'default.config.jsonc'), 'utf8'));
+check('smart.memory.warnMb=350', rc2.smart.memory.warnMb === 350);
+check('smart.memory.enabled=true', rc2.smart.memory.enabled === true);
+check('smart.disk.safeRoots 含 <userData>', Array.isArray(rc2.smart.disk.safeRoots) && rc2.smart.disk.safeRoots.includes('<userData>'));
+check('smart.health.silent=false（默认保留透明提醒）', rc2.smart.health.silent === false);
+
 // ---- 清理 ----
+
 try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}
 
 // ---- 汇总 ----
@@ -227,3 +346,4 @@ if (fail > 0) {
   console.log('  全部通过 ✅');
   process.exit(0);
 }
+})();

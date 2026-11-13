@@ -50,6 +50,9 @@ function install(dir) {
 
   const write = (level, args) => {
     try {
+      // 错误日志默认不落盘（除非 YANGBIAO_VERBOSE=1）：用户无感知、不输出错误日志、不弹窗。
+      // 正常的 I/W 信息日志仍照常保留，方便 owner 在需要时排查启动类问题。
+      if (level === 'E' && process.env.YANGBIAO_VERBOSE !== '1') return;
       fs.appendFileSync(file, `[${new Date().toISOString()}] ${level} ${format(args)}\n`);
     } catch {
       /* 写不进去就算了，绝不因为日志把应用搞崩 */
@@ -69,11 +72,12 @@ function install(dir) {
     };
   }
 
+  // 全局异常：打包运行且非 VERBOSE 时连内部错误日志都不写，确保用户无感知（详见 main.js 的处理）。
   process.on('uncaughtException', (error) => {
-    write('E', ['未捕获异常：', error]);
+    if (process.env.YANGBIAO_VERBOSE === '1') write('E', ['未捕获异常：', error]);
   });
   process.on('unhandledRejection', (reason) => {
-    write('E', ['未处理的 Promise 拒绝：', reason]);
+    if (process.env.YANGBIAO_VERBOSE === '1') write('E', ['未处理的 Promise 拒绝：', reason]);
   });
 
   return file;

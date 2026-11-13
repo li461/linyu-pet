@@ -192,21 +192,29 @@ function main() {
       host.setVisibility(helperApi.visibilityMap());
     }
 
-    // ---------- 智能化模块（透明 / 可选 / 应用层；红线：不挂内核钩子、不静默安装第三方软件） ----------
+    // ---------- 智能化模块（透明 / 可选 / 应用层；红线：不挂内核钩子、不静默安装第三方软件、不动系统盘） ----------
     // 1) 场景感知（默认关闭，开启时屏角显示「👁 观察中」角标）：周期观察屏幕 → 本地启发式/可选视觉模型 →
     //    宠物气泡+音效碎碎念（默认不出本机；仅当用户在配置里显式填写 vision.endpoint + 自己的 key 才联网）。
     // 2) 后台异常响应（透明版）：持续监控桌宠自身健康（渲染端心跳 / 渲染进程崩溃 / 主进程内存），
     //    异常时弹窗提醒并给「去官网自己看」的入口 —— **绝不自动下载/静默安装任何软件**。
     // 3) 资源优化（应用层）：周期清自己的会话缓存、尽力 GC、清理自身过期临时文件/旧日志 —— 不碰系统级资源。
+    // 4) 内存优化（应用层）：只监控阳飙自己进程的工作集，超阈值才尽力 GC + 清会话缓存 —— 不碰别的进程。
+    // 5) 硬盘清理（应用层、自限）：只清理阳飙自己的用户数据目录（带严格路径白名单）—— 是「系统映像修复」的
+    //    安全替代，**不做任何系统/磁盘修复**（不 chkdsk、不动引导扇区、不动系统文件、不碰别的盘）。
+    // 全部后台模块循环体均 try/catch 静默跳过，异常不会弹窗、不会把桌宠搞崩（详见各模块文件头部注释）。
     const { SceneWatcher } = require('./scene-watcher');
     const { HealthMonitor } = require('./health-monitor');
     const { startResourceOptimizer } = require('./resource-optimizer');
+    const { MemoryOptimizer } = require('./memory-optimizer');
+    const { DiskCleanup } = require('./disk-cleanup');
 
     /** 退订所有后台模块（退出前调用，避免弹窗/轮询打到已销毁的窗口） */
     function stopSmartModules() {
       try { sceneWatcher.stop(); } catch {}
       try { healthMonitor.stop(); } catch {}
       try { if (typeof stopOptimizer === 'function') stopOptimizer(); } catch {}
+      try { if (typeof memoryOptimizer !== 'undefined' && memoryOptimizer) memoryOptimizer.stop(); } catch {}
+      try { if (typeof diskCleanup !== 'undefined' && diskCleanup) diskCleanup.stop(); } catch {}
     }
 
     const sceneWatcher = new SceneWatcher({
@@ -226,6 +234,21 @@ function main() {
     healthMonitor.start();
 
     const stopOptimizer = startResourceOptimizer(app);
+
+    // 4) 内存优化（应用层）：只管阳飙自己进程的内存，超阈值主动回收，不碰别的进程
+    const memoryOptimizer = new MemoryOptimizer({
+      app,
+      configPath,
+    });
+    memoryOptimizer.start();
+
+    // 5) 硬盘清理（应用层、自限）：只清理阳飙自己的用户数据目录（带严格路径白名单），
+    //    是「系统映像修复」的安全替代 —— 绝不做任何系统/磁盘修复
+    const diskCleanup = new DiskCleanup({
+      app,
+      configPath,
+    });
+    diskCleanup.start();
 
     // 心跳来自渲染端（每 3s 一次）→ 作为「还活着」的证据喂给健康监控
     app.on('yangbiao:heartbeat', (petId) => {
@@ -366,10 +389,13 @@ function main() {
     if (!quitting) app.quit();
   });
 
+  // 全局异常处理：保持静默执行，不弹窗、不打扰用户、确保用户无感知。
+  // 仅当显式开启 YANGBIAO_VERBOSE=1（owner 排障用）时才把异常写进内部日志；平时连内部错误日志都不输出。
+  // 后台任务异常已在各模块循环体内 try/catch 静默跳过；这里是最后兜底：记录（可选）后继续运行，不退出、不弹窗。
   process.on('uncaughtException', (error) => {
-    console.error('[yangbiao] 未捕获异常：', error);
+    if (process.env.YANGBIAO_VERBOSE === '1') console.error('[yangbiao] 未捕获异常（已静默跳过）：', error);
   });
   process.on('unhandledRejection', (reason) => {
-    console.error('[yangbiao] 未处理的 Promise 拒绝：', reason);
+    if (process.env.YANGBIAO_VERBOSE === '1') console.error('[yangbiao] 未处理的 Promise 拒绝（已静默跳过）：', reason);
   });
 }
