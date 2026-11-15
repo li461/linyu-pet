@@ -27,6 +27,25 @@ const path = require('node:path');
 
 const FF = path.join(__dirname, '..', 'ffmpeg.exe');
 
+/**
+ * 强去溢色开关（YB_STRONG_DESPILL=1）：针对绿幕在半透明边缘残留的绿边。
+ * 默认关闭，行为与原来完全一致；只有显式开启才启用。
+ * 做法：把 G 压到不超过邻近 R/B 的较高者（经典 despill），再叠加原有的减色。
+ * 只作用于 alpha>0 的前景/边缘像素，不会动已经全透明的背景。
+ */
+const STRONG_DESPILL = process.env.YB_STRONG_DESPILL === '1';
+function despill(rgb, p, g, a) {
+  const spill = Math.min(Math.max(g, 0), 90) * (1 - a) * 0.7;
+  if (spill > 0) rgb[p + 1] = Math.max(0, rgb[p + 1] - spill);
+  if (STRONG_DESPILL && a > 0) {
+    const rbMax = rgb[p] > rgb[p + 2] ? rgb[p] : rgb[p + 2];
+    // 绿幕溢色让 G 明显高于 R/B；把它夹到 R/B 的较高者，边缘就不发绿了。
+    // 半透明边缘(a 小)压得最狠——直接夹到 rbMax；纯前景(a≈1)影响很小。
+    const cap = rbMax + 2;
+    if (rgb[p + 1] > cap) rgb[p + 1] = cap + Math.round((rgb[p + 1] - cap) * (1 - a) * (1 - a));
+  }
+}
+
 const CANVAS_W = 640;
 const CANVAS_H = 360;
 const CHAR_H = 234;
@@ -309,8 +328,7 @@ function main() {
       const g = Math.min(rgb[p + 1] - rgb[p], rgb[p + 1] - rgb[p + 2]);
       let a = (g - lo) / Math.max(1, hi - lo);
       a = a < 0 ? 0 : a > 1 ? 1 : a;
-      const spill = Math.min(Math.max(g, 0), 90) * (1 - a) * 0.7;
-      if (spill > 0) rgb[p + 1] = Math.max(0, rgb[p + 1] - spill);
+      despill(rgb, p, g, a);
       rawAlpha[i] = (1 - a) * 255;
     }
     minFilter(rawAlpha, tmpF, w, h);
@@ -447,8 +465,7 @@ function main() {
       const g = Math.min(rgb[p + 1] - rgb[p], rgb[p + 1] - rgb[p + 2]);
       let a = (g - lo) / Math.max(1, hi - lo);
       a = a < 0 ? 0 : a > 1 ? 1 : a;
-      const spill = Math.min(Math.max(g, 0), 90) * (1 - a) * 0.7;
-      if (spill > 0) rgb[p + 1] = Math.max(0, rgb[p + 1] - spill);
+      despill(rgb, p, g, a);
     }
 
     const b = boxes[i];
