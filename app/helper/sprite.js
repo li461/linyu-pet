@@ -136,6 +136,15 @@ class PetSprite {
     //   光标移到输入框（不在身体命中区）就会被 onMouseMove 翻回穿透，点击全被透传）
     this.chatClose = null;
     this.chatOpen = false;
+    // 互动玩法状态（全部挂在已有事件上，不新增任何轮询）
+    // 注：原「光标快速划过吓一跳」已移除——挂在 mousemove 上每 4 秒就可能打断一次待机链，
+    // 三只叠加会让画面一直在乱切动画。自动动画只在用户主动操作与明确的玩法回合里触发。
+    this.hideSeekActive = false;
+    this.throwCombo = 0;
+    this.lastThrowAt = 0;
+    if (window.petBridge && window.petBridge.onHideSeek) {
+      window.petBridge.onHideSeek((p) => this.onHideSeekMsg(p));
+    }
 
     // DOM：sprite 钉在窗口内 (margin.l, margin.t)；宠物"位置"= sprite 位置，窗口随余量外扩
     this.el = document.createElement('div');
@@ -904,6 +913,20 @@ class PetSprite {
       }
       prevGrounded = grounded;
       if (res.atRest) {
+        // 抛接挑战：20 秒内连续抛接计数（纯本地，不跨进程）；三连给一次积分弹窗
+        const tLand = performance.now();
+        this.throwCombo = tLand - (this.lastThrowAt || 0) < 20000 ? this.throwCombo + 1 : 1;
+        this.lastThrowAt = tLand;
+        this.report('throw', { combo: this.throwCombo });
+        if (this.throwCombo >= 3) {
+          const hr = this.hit.getBoundingClientRect();
+          S.mountScorePopup({
+            x: hr.left + hr.width / 2, y: hr.top,
+            score: this.throwCombo * 10, speed: 0, size: this.size,
+          });
+          this.report('combo', { combo: this.throwCombo });
+          this.throwCombo = 0;
+        }
         this.throwRef = null;
         this.throwState = null;
         this.customPos = { rx: (this.pos.x + this.halfW) / VIEW.w, ry: (this.pos.y + this.halfH) / VIEW.h };
@@ -1186,12 +1209,24 @@ class PetSprite {
     const wy = Number.isFinite(e.clientY) ? e.clientY : toLocal(e.screenY) - (this.pos.y + VIEW.y - this.margin.t);
     const px = wx - this.margin.l;
     const py = wy - this.margin.t;
+    // 这里只做命中区穿透判定。不要在这里播任何动画：鼠标移动是最高频的输入，
+    // 一旦挂钩就会不断打断待机链（每段 5 秒），画面看起来像一直在乱动。
     this.setInteractive(px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h);
   }
 
   onClick() {
     const d = this.dragState;
     if (d.active || d.dragging || this.justDragged) return;
+    // 捉迷藏：点中藏起来的这只就算找到（先于其它分支，别被飞行/积分逻辑吞掉）
+    if (this.hideSeekActive) {
+      this.hideSeekActive = false;
+      this.el.style.transform = '';
+      this.report('found');
+      const pool = this.animations.clicks.length ? this.animations.clicks : this.animations.idle;
+      this.playOnce(S.pick(pool));
+      return;
+    }
+    this.report('click');
     // 开关「点击回应」关掉：不做动作也不出声，但**保留"点一下让飞行的它停下"**——
     // 那属于抛掷手感的一部分，关掉点击响应不该让它在屏幕里一直飞。
     if (this.switches.click === false) {
@@ -1255,6 +1290,8 @@ class PetSprite {
     const tools = [];
     tools.push(
       { label: '说句话', action: 'whisper' },
+      { label: '聊一句', action: 'chat' },
+      { label: '互动图鉴', action: 'album' },
       { label: '回到初始位置', action: 'home' },
       // 按宠物显隐：只藏这一只，另一只照常。恢复点在托盘（「显示宠物」子菜单 +
       // 单击托盘图标）——窗口藏起来之后就没法再右键了，这是刻意的单向设计。
@@ -1316,7 +1353,11 @@ class PetSprite {
       return;
     }
     if (leaf.action === 'chat') {
-      this.showChatFromMenu(); // 打开对话弹窗（记忆经 host /chat 读写，浏览器/桌面同一实例共享）
+      this.showChatFromMenu(); // 打开对话弹窗（回复由 host /chat 的本地关键词引擎生成）
+      return;
+    }
+    if (leaf.action === 'album') {
+      this.showAlbum();
       return;
     }
     if (leaf.action === 'home') {
@@ -1386,6 +1427,63 @@ class PetSprite {
       .catch((e) => {
         console.warn('[yangbiao] 菜单碎碎念异常', e);
       });
+  }
+
+  /** 上报一次互动到 host（一次性请求，不新增轮询；失败静默） */
+  report(kind, extra) {
+    try {
+      fetch(BASE + '/event', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(Object.assign({ pet: this.pet.id, kind }, extra || {})),
+      }).catch(() => {});
+    } catch { /* 静默 */ }
+  }
+
+  /** 互动图鉴：读 /state 的 sections.petMemory，弹一个轻量面板（12s 自动收起） */
+  showAlbum() {
+    const old = document.querySelector('.yangbiao-album');
+    if (old) old.remove();
+    fetch(BASE + '/state').then((r) => r.json()).then((s) => {
+      const d = s && s.sections && s.sections.petMemory && s.sections.petMemory.data;
+      const box = document.createElement('div');
+      box.className = 'yangbiao-album';
+      box.style.cssText = 'position:fixed;z-index:2147483003;left:10px;top:10px;max-width:270px;max-height:70vh;overflow:auto;padding:12px 14px;background:rgba(255,255,255,.98);border:1px solid rgba(0,0,0,.12);border-radius:10px;color:#2b2b2b;font-size:12px;line-height:1.7;';
+      const h = document.createElement('div');
+      h.textContent = '互动图鉴';
+      h.style.cssText = 'font-size:14px;font-weight:500;margin-bottom:6px;';
+      box.appendChild(h);
+      const lines = [];
+      if (d) {
+        lines.push(`累计 ${d.points} 点 · 来了 ${d.seenDays} 天`);
+        for (const p of d.byPet || []) lines.push(`${p.id}：${p.level} ${p.points} 点 · ${p.mood}`);
+        lines.push('— 成就 —');
+        for (const a of d.unlocked || []) lines.push(`${a.got ? '✓' : '○'} ${a.label}`);
+      } else {
+        lines.push('还没有互动记录，摸摸它试试。');
+      }
+      for (const line of lines) {
+        const el = document.createElement('div');
+        el.textContent = line;
+        box.appendChild(el);
+      }
+      document.body.appendChild(box);
+      setTimeout(() => box.remove(), 12000);
+    }).catch(() => {});
+  }
+
+  /** 捉迷藏：主进程挑中这只 → 缩小藏起来；点中即恢复并上报 found */
+  onHideSeekMsg(payload) {
+    if (payload && payload.mode === 'start') {
+      this.hideSeekActive = true;
+      this.el.style.transition = 'transform .35s ease';
+      const dx = (Math.random() < 0.5 ? -1 : 1) * (50 + Math.random() * 80);
+      this.el.style.transform = `scale(0.55) translate(${dx}px, -18px)`;
+      if (typeof this.showWhisper === 'function') this.showWhisper('来找我呀', '');
+    } else {
+      this.hideSeekActive = false;
+      this.el.style.transform = '';
+    }
   }
 
   // 「对话」菜单：最简输入框（shared 组件，与浏览器同一份）——回车发送后弹窗消失，

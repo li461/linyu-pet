@@ -470,6 +470,114 @@ w5.readSwitches = () => { swCalls += 1; return { scene: true }; };
 w5.tick();
 check('全隐藏时 tick 不读开关表', swCalls === 0);
 
+// ---- 10) 互动记忆 / 本地对话 / 关系玩法 ----
+section('10) 记忆 / 对话 / 关系玩法');
+const { PetMemory, levelOfPoints } = require('../app/pet-memory');
+const { reply, findAnim } = require('../app/chat-engine');
+const { PlayModes } = require('../app/play-modes');
+
+let pclock = 1700000000000;
+let stored = {};
+const mem = new PetMemory({
+  read: () => stored,
+  write: (d) => { stored = JSON.parse(JSON.stringify(d)); },
+  now: () => pclock,
+});
+check('记忆初始化首次见面时间', mem.data.firstSeenAt === pclock);
+const rec1 = mem.record('p1', 'click', { jealousyClicks: 5 });
+check('点击事件计分 +2', rec1.points === 2);
+check('首次点击解锁成就', rec1.achievements.includes('第一次摸到它'));
+let jealous = false;
+for (let i = 0; i < 5; i += 1) {
+  if (mem.record('p1', 'click', { jealousyClicks: 5 }).jealous) jealous = true;
+}
+check('连点同一只触发争宠信号', jealous);
+check('亲密度 60 点 = 亲近', levelOfPoints(60).name === '亲近');
+check('心情不超过 +2', mem.mood('p1') <= 2);
+mem.record('p1', 'throw');
+check('被甩出去心情下降', mem.mood('p1') < 2);
+mem.markBye(); // 模拟上次退出
+pclock += 10 * 3600000;
+check('久别间隔按分钟计', mem.sessionGap() >= 600);
+mem.markHello();
+check('会话开始刷新 lastSeenAt', mem.data.lastSeenAt === pclock);
+const sum = mem.summary();
+check('图鉴摘要含已解锁成就', Array.isArray(sum.unlocked) && sum.unlocked.some((a) => a.got));
+mem.dirty = true;
+check('写盘 10 秒节流', mem.flush(false) === false);
+pclock += 20000;
+check('节流过后真正落盘', mem.flush(false) === true && !!stored.byPet);
+
+const chatCtx = {
+  petName: '阳飙', animNames: ['转圈圈', '点击回应-开心跃动', '原地小憩沉眠'],
+  address: '小伙伴', moodWord: '挺高兴', gapMinutes: 700, hour: 23, rnd: () => 0,
+};
+check('聊天：转圈点播真实动画', reply('转个圈', chatCtx).anim === '转圈圈');
+check('聊天：别吵静音一小时', reply('别吵', chatCtx).silentMs === 3600000);
+check('聊天：陪我十分钟', reply('陪我十分钟', chatCtx).promiseMin === 10);
+check('聊天：捉迷藏指令', reply('捉迷藏', chatCtx).action === 'hide-seek');
+check('聊天：久别带小时数', /小时/.test(reply('好久不见', chatCtx).text));
+check('聊天：夸奖加心情', reply('你真可爱', chatCtx).moodDelta === 1);
+check('聊天：挨骂减心情', reply('你真讨厌', chatCtx).moodDelta === -1);
+check('聊天：兜底不为空', reply('随便说点什么', chatCtx).text.length > 0);
+check('findAnim 按关键字命中', findAnim(['超大伸懒腰'], ['伸懒腰']) === '超大伸懒腰');
+check('聊天：素材缺失时回退动画',
+  reply('转个圈', Object.assign({}, chatCtx, { animNames: ['点击回应-开心跃动'] })).anim === '点击回应-开心跃动');
+
+const playSaid = [], playAnims = [], playMsgs = [];
+const fakeHost = {
+  petsList: [{ id: 'a', name: '甲' }, { id: 'b', name: '乙' }, { id: 'c', name: '丙' }],
+  isPetVisible: () => true,
+  animNamesFor: () => ['转圈圈', '点击回应-开心跃动'],
+  say: (id, text) => playSaid.push({ id, text }),
+  playAnim: (id, n) => playAnims.push({ id, n }),
+  publishMemory: () => {},
+  silentUntil: 0,
+  pauseWhisperUntil: () => {},
+};
+const mem2 = new PetMemory({ read: () => ({}), write: () => {}, now: () => pclock });
+const helper = { petIds: () => ['a', 'b', 'c'], sendToPet: (id, ch, p) => playMsgs.push({ id, ch, p }) };
+const play = new PlayModes({
+  host: fakeHost, memory: mem2, helperApi: helper,
+  cfg: { social: false }, now: () => pclock, rnd: () => 0.99,
+});
+check('聊天执行体返回 ok', play.handleChat('a', '转个圈').ok === true);
+check('聊天真的点播了动画', playAnims.length === 1 && playAnims[0].n === '转圈圈');
+check('聊天有回复台词', playSaid.some((x) => x.id === 'a'));
+check('互动上报返回积分', play.handleEvent('a', 'click').ok === true);
+check('捉迷藏每天只开一次', play.startHideSeek('a') === true && play.startHideSeek('a') === false);
+mem2.data.lastSeenAt = pclock - 10 * 3600000;
+check('久别问候被触发', play.greetIfLongAbsent() === true);
+play.stop();
+
+// ---- 节奏收敛：自动反应必须稀疏，别让动画/台词过密 ----
+const gate = new PlayModes({
+  host: fakeHost, memory: mem2, helperApi: helper,
+  cfg: { socialCooldownSec: 300 }, now: () => pclock, rnd: () => 0.99,
+});
+check('自动社交闸门首次放行', gate.trySocial() === true);
+check('冷却窗口内第二次被挡下', gate.trySocial() === false);
+pclock += 301000;
+check('冷却过后重新放行', gate.trySocial() === true);
+gate.stop();
+
+const mem3 = new PetMemory({ read: () => ({ lastSeenAt: pclock }), write: () => {}, now: () => pclock });
+const quietPlay = new PlayModes({
+  host: fakeHost, memory: mem3, helperApi: helper,
+  cfg: {}, now: () => pclock, rnd: () => 0,
+});
+check('默认不自动开捉迷藏', quietPlay.greetIfLongAbsent() === false && quietPlay.timers.length === 0);
+quietPlay.stop();
+
+const spriteSrc = fs.readFileSync(path.join(__dirname, '..', 'app', 'helper', 'sprite.js'), 'utf8');
+check('鼠标移动不再自动播动画（吓一跳已移除）', !spriteSrc.includes('this.startleUntil'));
+
+check('config.play.social=true', rc2.play && rc2.play.social === true);
+check('config.play.jealousyClicks=5', rc2.play.jealousyClicks === 5);
+check('config.play 默认克制档 relay=0.025 / echo=0.05', rc2.play.relayChance === 0.025 && rc2.play.echoChance === 0.05);
+check('config.play.socialCooldownSec=300', rc2.play.socialCooldownSec === 300);
+check('config.play.autoHideSeek 默认关', rc2.play.autoHideSeek === false);
+
 // ---- 清理 ----
 
 try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {}

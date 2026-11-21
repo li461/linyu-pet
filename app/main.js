@@ -13,12 +13,16 @@
  */
 
 const path = require('node:path');
+const fs = require('node:fs');
 
 const { app, BrowserWindow, dialog, screen } = require('electron');
 
 const { PetHost } = require('./host');
+const { PetMemory } = require('./pet-memory');
+const { PlayModes } = require('./play-modes');
+const { parseJsonc } = require('./jsonc');
 const {
-  ensureConfig, readState, readPositions, readVisibility, setVisible, readPetSettings, writePetSetting, applyStateOverlay,
+  ensureConfig, readState, writeState, readPositions, readVisibility, setVisible, readPetSettings, writePetSetting, applyStateOverlay,
 } = require('./settings');
 const switches = require('./switches');
 const trayApi = require('./tray');
@@ -191,6 +195,19 @@ function main() {
     if (helperApi && typeof helperApi.visibilityMap === 'function') {
       host.setVisibility(helperApi.visibilityMap());
     }
+
+    // ---------- 互动记忆 / 三只关系 / 本地对话 / 主动玩法 ----------
+    // 全部事件驱动：只在点击、聊天、说话、回来时被唤醒，不新增任何常驻定时器。
+    // state.json 沿用 settings.writeState 的原子替换，写盘按 10 秒节流。
+    let playCfg = {};
+    try { playCfg = parseJsonc(fs.readFileSync(configPath, 'utf8')).play || {}; } catch { /* 用代码内置默认 */ }
+    const petMemory = new PetMemory({
+      read: () => readState(app).petMemory || {},
+      write: (data) => writeState(app, { petMemory: data }),
+    });
+    const playModes = new PlayModes({ host, memory: petMemory, helperApi, cfg: playCfg });
+    host.attachPlay(petMemory, playModes);
+    playModes.greetIfLongAbsent();
 
     // ---------- 智能化模块（透明 / 可选 / 应用层；红线：不挂内核钩子、不静默安装第三方软件、不动系统盘） ----------
     // 1) 场景感知 v2（默认关闭，开启时屏角显示「👁 状态感知」角标）：默认零截屏，

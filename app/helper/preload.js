@@ -80,6 +80,10 @@ contextBridge.exposeInMainWorld('petBridge', {
   onSceneSay(cb) {
     ipcRenderer.on('pet:scene-say', (e, payload) => cb(payload));
   },
+  // 捉迷藏：主进程挑中这只 → 缩小藏起来；用户点中它 → 渲染端上报 found
+  onHideSeek(cb) {
+    ipcRenderer.on('pet:hide-seek', (e, payload) => cb(payload || {}));
+  },
   // 健康监控心跳：渲染端周期性上报"我还活着"，主进程据此判定卡死
   heartbeat(petId) {
     ipcRenderer.send('pet:heartbeat', { petId: String(petId || '') });

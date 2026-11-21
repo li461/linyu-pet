@@ -191,6 +191,11 @@ class PetHost {
      * @type {Record<string, boolean>}
      */
     this.visibility = {};
+    /** 互动记忆 / 玩法（由主进程注入，见 attachPlay） */
+    this.memory = null;
+    this.play = null;
+    /** 「别吵」指令的静音截止时刻 */
+    this.silentUntil = 0;
   }
 
   /** 服务基址（renderer 用它拼 BASE） */
@@ -256,6 +261,48 @@ class PetHost {
     return this.visibility[petId] !== false;
   }
 
+  /** 主进程注入记忆与玩法模块（本地对话 / 关系 / 主动玩法都挂在这里） */
+  attachPlay(memory, play) {
+    this.memory = memory;
+    this.play = play;
+    this.publishMemory();
+  }
+
+  /** 把记忆摘要发布到 /state 的 sections.petMemory，供右键图鉴页读取 */
+  publishMemory() {
+    if (!this.memory) return;
+    try { this.writeLeaf('sections', '_', 'petMemory', this.memory.summary()); } catch { /* 静默 */ }
+  }
+
+  /** 「别吵」：暂停自动碎碎念，到点用一次性定时器恢复（不新增常驻循环） */
+  pauseWhisperUntil(ts) {
+    if (this.whisperTimer) clearTimeout(this.whisperTimer);
+    this.whisperTimer = null;
+    this.whisperTimer = setTimeout(() => {
+      this.whisperTimer = null;
+      this.scheduleWhisper();
+    }, Math.max(0, ts - Date.now()));
+    if (this.whisperTimer.unref) this.whisperTimer.unref();
+  }
+
+  /** 某只宠物可用的动画名（供本地对话点播，避免点到不存在的素材） */
+  animNamesFor(petId) {
+    const out = new Set();
+    for (const conf of Object.values(this.config || {})) {
+      if (!conf || !Array.isArray(conf.pets) || !conf.pets.some((p) => p && p.id === petId)) continue;
+      const a = conf.animations || {};
+      for (const k of ['idle', 'turn', 'drag', 'clicks']) {
+        (a[k] || []).forEach((x) => { const n = typeof x === 'string' ? x : x && x.name; if (n) out.add(n); });
+      }
+      ((a.moves && a.moves.actions) || []).forEach((x) => { const n = typeof x === 'string' ? x : x && x.name; if (n) out.add(n); });
+      for (const cat of a.categories || []) (cat.actions || []).forEach((x) => { const n = typeof x === 'string' ? x : x && x.name; if (n) out.add(n); });
+      for (const arr of Object.values(a.events || {})) {
+        if (Array.isArray(arr)) arr.forEach((x) => { if (x) out.add(x); });
+      }
+    }
+    return [...out].filter(Boolean);
+  }
+
   /** 当前宠物实例列表（拍平所有角色组，顺序 = 配置里 main → cast 的键顺序） */
   get petsList() {
     if (!this.config) return [];
@@ -313,6 +360,9 @@ class PetHost {
   async stop() {
     if (this.whisperTimer) clearTimeout(this.whisperTimer);
     this.whisperTimer = null;
+    // 清掉所有一次性玩法定时器，并把互动记忆强制落盘
+    if (this.play) { try { this.play.stop(); } catch { /* 静默 */ } }
+    if (this.memory) { try { this.memory.markBye(); this.memory.flush(true); } catch { /* 静默 */ } }
     if (!this.server) return;
     await new Promise((resolve) => this.server.close(() => resolve()));
     this.server = null;
@@ -447,6 +497,8 @@ class PetHost {
     // 去重/记忆记「原文」：加过口癖前缀的句子不该污染台词池的比对
     this.noteSaid(petId, raw === undefined ? t : String(raw));
     this.log(`[host] ${petId} 说：${t}`);
+    // 社交钩子：另一只偶尔接一句 / 三只接力（play-modes 内部防递归）
+    if (this.play) { try { this.play.afterSay(petId, t); } catch { /* 静默 */ } }
   }
 
   /**
@@ -486,6 +538,7 @@ class PetHost {
     this.whisperTimer = null;
     const cfg = this.whisperConfig;
     if (!cfg || cfg.enabled === false) return;
+    if (Date.now() < this.silentUntil) return; // 「别吵」期间不排下一句，恢复定时器到点会再调
     // 逐项开关「自动碎碎念」：按宠物各自判断——某只关掉，就不再把台词排到它身上；
     // 两只都关掉时干脆不排下一次（手动右键「说句话」走 /whisper，不经过这里，所以那条路径不受影响）。
     // 多宠物：在**开启了碎碎念且有台词**的宠物里随机挑一只说话（原来恒取第一只，
@@ -628,6 +681,20 @@ class PetHost {
       if (!petId || !name) return this.send(res, 400, { ok: false, error: '需要 pet 与 name' });
       this.playAnim(petId, name);
       return this.send(res, 200, { ok: true });
+    }
+    // 本地对话：UI（shared-core 的 chat 弹窗 + 右键「聊一句」）早就写好了，
+    // 这里补上后端。纯关键词引擎，离线、不联网、不新增常驻循环。
+    if (route === '/chat' && method === 'POST') {
+      const body = await this.readJson(req);
+      if (!this.play) return this.send(res, 200, { ok: false, reason: 'not-ready' });
+      const out = this.play.handleChat(url.searchParams.get('pet') || body.pet, String(body.text || ''));
+      return this.send(res, 200, out);
+    }
+    // 渲染端上报互动（点击 / 拖拽 / 抛掷 / 捉迷藏找到 / 连击）：一次性请求，无轮询
+    if (route === '/event' && method === 'POST') {
+      const body = await this.readJson(req);
+      if (!this.play) return this.send(res, 200, { ok: false });
+      return this.send(res, 200, this.play.handleEvent(String(body.pet || ''), String(body.kind || ''), body));
     }
     if (route.startsWith('/thumb/')) {
       // /thumb/<素材根>/<动画名>.webm —— 素材根 = 角色组键名，映射到 assets 下的子目录
