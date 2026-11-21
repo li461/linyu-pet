@@ -193,8 +193,9 @@ function main() {
     }
 
     // ---------- 智能化模块（透明 / 可选 / 应用层；红线：不挂内核钩子、不静默安装第三方软件、不动系统盘） ----------
-    // 1) 场景感知（默认关闭，开启时屏角显示「👁 观察中」角标）：周期观察屏幕 → 本地启发式/可选视觉模型 →
-    //    宠物气泡+音效碎碎念（默认不出本机；仅当用户在配置里显式填写 vision.endpoint + 自己的 key 才联网）。
+    // 1) 场景感知 v2（默认关闭，开启时屏角显示「👁 状态感知」角标）：默认零截屏，
+    //    只读系统空闲状态，在离开回来 / 久坐 / 深夜 / 解锁唤醒时说具体的话。
+    //    想让它看懂屏幕需把 contentAware 置 true（低频截小图 + 本地分类）；填 vision.endpoint 才联网。
     // 2) 后台异常响应（透明版）：持续监控桌宠自身健康（渲染端心跳 / 渲染进程崩溃 / 主进程内存），
     //    异常时弹窗提醒并给「去官网自己看」的入口 —— **绝不自动下载/静默安装任何软件**。
     // 3) 资源优化（应用层）：周期清自己的会话缓存、尽力 GC、清理自身过期临时文件/旧日志 —— 不碰系统级资源。
@@ -222,6 +223,10 @@ function main() {
       helperApi,
       configPath,
       readSwitches: (a, petId) => switches.readSwitches(a, petId),
+      // 场景感知说的话也记进宿主的去重窗口，避免和碎碎念撞车
+      onSay: (text, petIds) => {
+        try { for (const id of petIds || []) host.noteSaid(id, text); } catch { /* 静默 */ }
+      },
     });
     sceneWatcher.start();
 
@@ -366,11 +371,12 @@ function main() {
       }, 6000);
     }
 
-    // 托盘菜单要跟着窗口显隐刷新：窗口 show/hide 之后补一拍
+    // 托盘菜单要跟着窗口显隐刷新：显隐出口本身会刷新，这里只是低频兜底。
+    // 原来 8s 一次，隐藏态也在空转；改 60s，资源占用几乎为零。
     app.on('browser-window-focus', () => trayApi.refresh(trayDeps));
     setInterval(() => {
       if (!quitting) trayApi.refresh(trayDeps);
-    }, 8000).unref();
+    }, 60000).unref();
 
     app.on('before-quit', () => {
       quitting = true;

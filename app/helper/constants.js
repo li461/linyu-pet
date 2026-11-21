@@ -137,7 +137,7 @@ const SWITCH_ITEMS = [
   { key: 'wander', label: '主动走动' },
   { key: 'drag', label: '可拖拽' },
   { key: 'posMemory', label: '记住位置' },
-  // 场景感知：观察屏幕并碎碎念（默认关，详见配置 smart.scene；开启时屏角显示「👁 观察中」）
+  // 场景感知：状态提醒（久坐 / 深夜 / 离开回来），默认零截屏（默认关，详见配置 smart.scene；开启时屏角显示「👁 状态感知」）
   { key: 'scene', label: '场景感知' },
 ];
 // 窗口四周外扩 = 该比例 × 宠物尺寸：为气泡 / 未来可能的弹窗预留显示空间；

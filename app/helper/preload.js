@@ -76,7 +76,7 @@ contextBridge.exposeInMainWorld('petBridge', {
   onVisible(cb) {
     ipcRenderer.on('pet:visible', (e, visible) => cb(!!visible));
   },
-  // 场景感知：主进程把分析出的一句台词发下来，渲染端据此让宠物气泡+音效说出来
+  // 场景感知：主进程在有意义的状态跃迁时发一句台词（payload 带 petId 定向），渲染端据此弹气泡+音效
   onSceneSay(cb) {
     ipcRenderer.on('pet:scene-say', (e, payload) => cb(payload));
   },

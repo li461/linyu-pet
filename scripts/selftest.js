@@ -4,7 +4,7 @@
  *
  * 用 mock 的 electron 拦截 require('electron')，直接对三个新模块的导出逻辑做单元级验证：
  *   - resource-optimizer: pruneOwnTemp 的清理规则、run 不抛错
- *   - scene-watcher:       computeStats / motionOf / heuristicLine / visionDescribe(无 endpoint 走 null)
+ *   - scene-watcher v2:    状态机 / 冷却 / 零截屏 / 可选内容识别 / computeStats / classify / lineFor
  *   - health-monitor:      loadConfig 合并、心跳超时告警、冷却、渲染崩溃上报、start/stop
  * 并附带对所有 app/*.js 做 node --check 语法校验、对 config 做 jsonc 解析校验。
  *
@@ -21,6 +21,7 @@ const cp = require('node:child_process');
 const dialogCalls = [];
 const mockElectron = {
   desktopCapturer: {},
+  powerMonitor: { getSystemIdleTime: () => 0, on: () => {}, removeListener: () => {} },
   dialog: {
     showMessageBox: (opts) => {
       dialogCalls.push(opts);
@@ -110,11 +111,9 @@ try {
 } catch (e) { runOk = false; console.log('  run/start error: ' + e); }
 check('resource-optimizer.run + start/stop 不抛错', runOk);
 
-// ---- 3) scene-watcher: 纯函数 ----
-section('3) scene-watcher 纯函数');
-const { SceneWatcher } = require('../app/scene-watcher');
-// computeStats/motionOf/heuristicLine 等为模块内部函数、未导出；这里通过实例化后的公开行为验证
-// （可实例化、loadConfig 合并正确、无目标时 activeTargets 为空、start/stop 不抛错）。
+// ---- 3) scene-watcher v2: 默认配置 / 状态机 / 冷却 / 零截屏 / 纯函数 ----
+section('3) scene-watcher v2 行为');
+const { SceneWatcher, computeStats, motionOf, classify, lineFor } = require('../app/scene-watcher');
 const sceneInst = new SceneWatcher({
   app: {}, helperApi: { visibilityMap: () => ({}), petIds: () => [] },
   configPath: path.join(ud, 'nope.config.jsonc'), readSwitches: () => ({}),
@@ -125,12 +124,105 @@ check('scene 默认 mode=heuristic', cfgLoaded.mode === 'heuristic');
 check('scene 默认 speak=false', cfgLoaded.speak === false);
 check('scene 默认 lines 非空 (' + (cfgLoaded.lines || []).length + ')', Array.isArray(cfgLoaded.lines) && cfgLoaded.lines.length > 0);
 check('scene 默认 vision.endpoint 为空（不联网）', cfgLoaded.vision && cfgLoaded.vision.endpoint === '');
-// activeTargets 在无人开启场景开关时为空
+check('scene 默认 contentAware=false（零截屏）', cfgLoaded.contentAware === false);
+check('scene 默认 pollMs=30000', cfgLoaded.pollMs === 30000);
 check('无目标时 activeTargets 为空', Array.isArray(sceneInst.activeTargets()) && sceneInst.activeTargets().length === 0);
-// start/stop 不抛错
 let sceneStartOk = true;
 try { sceneInst.start(); sceneInst.stop(); } catch (e) { sceneStartOk = false; console.log('  scene start/stop error: ' + e); }
 check('SceneWatcher start/stop 不抛错', sceneStartOk);
+
+// 注入时钟 / 空闲源 / 截屏计数器，验证状态机完全不依赖真实时间
+let clock = 1700000000000;
+let idleSec = 0;
+let captures = 0;
+const sent = [];
+function mkWatcher() {
+  return new SceneWatcher({
+    app: {},
+    helperApi: {
+      visibilityMap: () => ({ p1: true }), petIds: () => ['p1'],
+      sendToPet: (id, ch, p) => sent.push({ id, ch, p }),
+    },
+    configPath: path.join(ud, 'scene.config.jsonc'),
+    readSwitches: () => ({ scene: true }),
+    now: () => clock,
+    powerMonitor: { getSystemIdleTime: () => idleSec, on: () => {}, removeListener: () => {} },
+    desktopCapturer: { getSources: async () => { captures += 1; return []; } },
+  });
+}
+function quietNight(w) { w.cfg.nightStartHour = 0; w.cfg.nightEndHour = 0; } // s==e → 恒不夜间
+
+const w1 = mkWatcher();
+w1.loadConfig();
+w1.cfg.cooldownMs = 0;
+w1.cfg.workBreakMs = 50 * 60000;
+quietNight(w1);
+captures = 0;
+sent.length = 0;
+w1.tick();
+check('contentAware=false 时 tick 完全不截屏', captures === 0);
+check('无事件时不刷屏（首轮零台词）', sent.length === 0);
+
+clock += 51 * 60000;
+sent.length = 0;
+w1.tick();
+check('连续工作超阈值触发久坐提醒', sent.some((x) => /51 分钟/.test(x.p.text)));
+sent.length = 0;
+w1.tick();
+check('同一工作段久坐只提醒一次', sent.length === 0);
+
+clock += 12 * 60000;
+idleSec = 720;
+w1.tick();
+check('长时间空闲进入 away 状态', w1.state === 'away');
+clock += 60000;
+idleSec = 0;
+sent.length = 0;
+w1.tick();
+check('离开回来带具体时长', sent.some((x) => /13 分钟/.test(x.p.text)));
+
+w1.cfg.cooldownMs = 300000;
+w1.state = 'away';
+w1.lastActiveAt = clock - 5 * 60000;
+clock += 1000;
+sent.length = 0;
+w1.tick();
+check('冷却期内不重复开口', sent.length === 0);
+
+const w2 = mkWatcher();
+w2.loadConfig();
+w2.cfg.cooldownMs = 0;
+w2.cfg.nightStartHour = 0;
+w2.cfg.nightEndHour = 24; // 全天算夜间
+sent.length = 0;
+w2.tick();
+check('深夜时段触发一次提醒', sent.some((x) => /还不睡|夜里/.test(x.p.text)));
+sent.length = 0;
+w2.tick();
+check('同一天深夜不重复提醒', sent.length === 0);
+
+const w3 = mkWatcher();
+w3.loadConfig();
+w3.cfg.contentAware = true;
+w3.cfg.contentIntervalMs = 60000;
+w3.cfg.workBreakMs = 99999999;
+quietNight(w3);
+captures = 0;
+w3.tick();
+check('contentAware=true 时才按需截屏', captures === 1);
+captures = 0;
+w3.tick();
+check('内容间隔内不重复截屏', captures === 0);
+
+// 纯函数
+const black = Buffer.alloc(160 * 90 * 4, 0);
+const st = computeStats(black, 160, 90);
+check('computeStats 全黑亮度为 0', st.brightness === 0);
+check('classify 全黑 → dark', classify(st) === 'dark');
+check('motionOf 相同小图为 0', motionOf(st.small, Float32Array.from(st.small)) === 0);
+check('lineFor 支持 {min} 模板变量', /51/.test(lineFor(
+  { linesByScene: { longWork: ['坐了 {min} 分钟'] }, lines: [] }, 'longWork', { min: 51 })));
+check('台词带 petId 定向投递', sent.length === 0 || sent.every((x) => x.p.petId === 'p1'));
 
 // ---- 4) health-monitor: 配置 / 告警 / 冷却 / 崩溃上报 / start-stop ----
 section('4) health-monitor 行为');
@@ -210,6 +302,9 @@ const { parseJsonc } = require('../app/jsonc');
 const realCfg = parseJsonc(fs.readFileSync(path.resolve(__dirname, '..', 'config', 'default.config.jsonc'), 'utf8'));
 check('smart.scene.lines 有 7 条', Array.isArray(realCfg.smart.scene.lines) && realCfg.smart.scene.lines.length === 7);
 check('smart.scene.mode=heuristic', realCfg.smart.scene.mode === 'heuristic');
+check('smart.scene.contentAware=false（默认零截屏）', realCfg.smart.scene.contentAware === false);
+check('smart.scene.pollMs=30000', realCfg.smart.scene.pollMs === 30000);
+check('smart.scene.linesByScene 存在', realCfg.smart.scene.linesByScene && typeof realCfg.smart.scene.linesByScene === 'object');
 check('smart.health.openToolUrl 指向 360 官网', realCfg.smart.health.openToolUrl === 'https://www.360.cn/');
 check('smart.health.cooldownMs=600000', realCfg.smart.health.cooldownMs === 600000);
 
@@ -330,6 +425,50 @@ check('smart.memory.warnMb=350', rc2.smart.memory.warnMb === 350);
 check('smart.memory.enabled=true', rc2.smart.memory.enabled === true);
 check('smart.disk.safeRoots 含 <userData>', Array.isArray(rc2.smart.disk.safeRoots) && rc2.smart.disk.safeRoots.includes('<userData>'));
 check('smart.health.silent=false（默认保留透明提醒）', rc2.smart.health.silent === false);
+
+// ---- 9) host 碎碎念「活人感」+ 场景感知联动 ----
+section('9) 活人感 / 去重 / 全隐藏停机');
+const { PetHost, humanizeLine, afterglowLine, clampUnit } = require('../app/host');
+const seq = (arr) => { let i = 0; return () => arr[Math.min(i++, arr.length - 1)]; };
+check('clampUnit 夹到 0~1', clampUnit(2, 0.2) === 1 && clampUnit(-1, 0.2) === 0);
+check('clampUnit 非法值用默认', clampUnit(undefined, 0.18) === 0.18);
+check('humanizeLine 未命中保持原句', humanizeLine('你好。', () => 0.99, 0.22) === '你好。');
+check('humanizeLine 命中加口癖', humanizeLine('你好。', seq([0.1, 0]), 0.22) === '嗯，你好。');
+check('humanizeLine 命中改停顿', humanizeLine('你好。', seq([0.1, 0.7]), 0.22) === '你好……');
+check('humanizeLine 命中「吧」', humanizeLine('你好。', seq([0.1, 0.9]), 0.22) === '你好吧。');
+check('afterglowLine 带补话前缀', /^(……对了，|啊，还有，|唔，刚想起来，)/.test(afterglowLine('你好。', () => 0)));
+check('whisper.humanize=true', rc2.whisper.humanize === true);
+check('whisper.humanizeRate=0.22', rc2.whisper.humanizeRate === 0.22);
+check('whisper.afterglowChance=0.18', rc2.whisper.afterglowChance === 0.18);
+
+const hp = Object.create(PetHost.prototype);
+hp.whisperLast = ''; hp.whisperLastByPet = {}; hp.recentByPet = {}; hp.lastSaidAt = 0;
+hp.writeLeaf = () => {}; hp.log = () => {};
+for (const t of ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I']) hp.noteSaid('p1', t);
+check('noteSaid 去重窗口上限 8', hp.recentByPet.p1.length === 8);
+check('noteSaid 记最近开口时间', hp.lastSaidAt > 0);
+check('noteSaid 保留最新几句', hp.recentByPet.p1.includes('I') && !hp.recentByPet.p1.includes('A'));
+hp.recentByPet.p1 = ['B'];
+check('pickLine 避开最近说过的话', hp.pickLine(['A', 'B', 'C', 'D'], 'p1', seq([0.3, 0.8])) === 'D');
+check('pickLine 只有一句时直给', hp.pickLine(['X'], 'p1', () => 0) === 'X');
+hp.recentByPet.p1 = [];
+hp.say('p1', '嗯，你好。', '你好。');
+check('say 用原文记去重', hp.recentByPet.p1.includes('你好。') && !hp.recentByPet.p1.includes('嗯，你好。'));
+
+const w4 = mkWatcher();
+w4.loadConfig();
+w4.cfg.cooldownMs = 0;
+const said = [];
+w4.onSay = (text, ids) => said.push({ text, ids });
+w4.sayRaw('测试台词', ['p1']);
+check('scene 说话会通知宿主去重', said.length === 1 && said[0].text === '测试台词' && said[0].ids[0] === 'p1');
+const w5 = mkWatcher();
+w5.loadConfig();
+w5.helperApi.visibilityMap = () => ({ p1: false, p2: false });
+let swCalls = 0;
+w5.readSwitches = () => { swCalls += 1; return { scene: true }; };
+w5.tick();
+check('全隐藏时 tick 不读开关表', swCalls === 0);
 
 // ---- 清理 ----
 

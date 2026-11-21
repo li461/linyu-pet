@@ -29,6 +29,43 @@ const { parseJsonc } = require('./jsonc');
 /** 路由前缀（renderer 的 BASE 常量写死了它，改这里必须同步改 app/helper/constants.js） */
 const ROUTE_PREFIX = '/yangbiao-7340';
 
+// ---------------------------------------------------------------- 一点「活人感」
+// 原则：不新增任何常驻循环，只在原有碎碎念定时器上做节奏与语气的小改动。
+//   1) 扩大去重窗口（最近 8 句），不再几分钟内复读同一句；
+//   2) 说完一句后小概率隔 20~70 秒「补一句」，像人忽然想起什么；
+//   3) 小概率加一个口癖/停顿，深夜把间隔拉长，别像计时器一样准时。
+const HUMANIZE_PREFIX = ['嗯，', '唔，', '啊，'];
+const AFTERGLOW_PREFIX = ['……对了，', '啊，还有，', '唔，刚想起来，'];
+
+/** 把配置项夹到 0~1；没填/非法用默认值 */
+function clampUnit(v, dflt) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : dflt;
+}
+
+/**
+ * 小概率给台词加一个口癖或把句尾换成停顿。命中率默认 22%，多数句子原样输出。
+ * @param {string} text
+ * @param {() => number} [rnd] 可注入随机源（自测）
+ * @param {number} [rate]
+ */
+function humanizeLine(text, rnd, rate) {
+  const t = String(text || '');
+  if (!t) return t;
+  const R = typeof rnd === 'function' ? rnd : Math.random;
+  if (R() >= clampUnit(rate, 0.22)) return t;
+  const mode = Math.floor(R() * 5);
+  if (mode < 3) return HUMANIZE_PREFIX[mode] + t;
+  if (mode === 3) return t.replace(/[。！？!?]+$/, '') + '……';
+  return t.replace(/[。！？!?]+$/, '') + '吧。';
+}
+
+/** 补话：接在上一句之后，带一点「刚想起来」的语气 */
+function afterglowLine(text, rnd) {
+  const R = typeof rnd === 'function' ? rnd : Math.random;
+  return AFTERGLOW_PREFIX[Math.floor(R() * AFTERGLOW_PREFIX.length)] + String(text || '');
+}
+
 /** 物理参数的兜底值：与 shared-core 的 DEFAULT_PHYSICS 同源（配置缺字段时用它） */
 const DEFAULT_PHYSICS = {
   gravity: 1400,
@@ -141,6 +178,13 @@ class PetHost {
     this.whisperLast = '';
     /** 每只宠物各自记住上一句，避免"跨角色去重"把不同台词池搅在一起 */
     this.whisperLastByPet = {};
+    /** 每只宠物最近说过的几句（去重窗口 8），避免几轮之内复读 */
+    this.recentByPet = {};
+    /** 最近一次开口时间：场景感知台词也经 noteSaid 写进来，避免两个通道撞话 */
+    this.lastSaidAt = 0;
+    /** 下一句是不是「补话」，以及该由哪只宠物补（不能换角色插嘴） */
+    this.afterglow = false;
+    this.afterglowPet = null;
     /**
      * 运行期可见性快照（petId → 是否显示），由主进程推来（托盘勾选 / 右键隐藏）。
      * 只用于一件事：**不给看不见的宠物排碎碎念**。空表 = 全部可见，行为与从前一致。
@@ -396,10 +440,31 @@ class PetHost {
    * @param {string} petId
    * @param {string} text
    */
-  say(petId, text) {
+  say(petId, text, raw) {
     if (!text) return;
-    this.writeLeaf('pets', petId, 'say', { text: String(text) });
-    this.log(`[host] ${petId} 说：${text}`);
+    const t = String(text);
+    this.writeLeaf('pets', petId, 'say', { text: t });
+    // 去重/记忆记「原文」：加过口癖前缀的句子不该污染台词池的比对
+    this.noteSaid(petId, raw === undefined ? t : String(raw));
+    this.log(`[host] ${petId} 说：${t}`);
+  }
+
+  /**
+   * 记一句「已经说过的话」。碎碎念与场景感知共用这个窗口，
+   * 免得刚提醒完久坐、转头又来一句「我在这儿陪你」。
+   * @param {string} petId
+   * @param {string} text
+   */
+  noteSaid(petId, text) {
+    if (!text) return;
+    const key = petId || '_';
+    const t = String(text);
+    const arr = this.recentByPet[key] || (this.recentByPet[key] = []);
+    arr.push(t);
+    if (arr.length > 8) arr.shift();
+    this.whisperLastByPet[key] = t;
+    this.whisperLast = t;
+    this.lastSaidAt = Date.now();
   }
 
   /**
@@ -437,15 +502,45 @@ class PetHost {
         this.linesFor(p.id).length > 0,
     );
     if (candidates.length === 0) return;
-    const pet = candidates[Math.floor(Math.random() * candidates.length)];
-    const lines = this.linesFor(pet.id);
+    let pet = candidates[Math.floor(Math.random() * candidates.length)];
+    // 补话必须接在同一只宠物身上，不然像别人插嘴
+    if (this.afterglowPet) {
+      const same = candidates.find((p) => p.id === this.afterglowPet);
+      if (same) pet = same;
+      this.afterglowPet = null;
+    }
 
-    const min = Math.max(20, Number(cfg.minSec) || 180);
-    const max = Math.max(min, Number(cfg.maxSec) || 420);
-    const waitMs = (min + Math.random() * (max - min)) * 1000;
+    const isAfterglow = this.afterglow === true;
+    this.afterglow = false;
+    const hour = new Date().getHours();
+    const late = hour >= 23 || hour < 6;
+    let waitMs;
+    if (isAfterglow) {
+      // 刚说完又想起什么：隔 20~70 秒补一句，补话不再连锁
+      waitMs = (20 + Math.random() * 50) * 1000;
+    } else {
+      const min = Math.max(20, Number(cfg.minSec) || 180);
+      const max = Math.max(min, Number(cfg.maxSec) || 420);
+      // 夜里人也不爱说话，间隔拉长一点
+      waitMs = (min + Math.random() * (max - min)) * 1000 * (late ? 1.6 : 1);
+    }
+    // 无论哪个通道刚开过口，至少隔 25 秒再说，别两句叠在一起
+    const since = Date.now() - (this.lastSaidAt || 0);
+    waitMs = Math.max(waitMs, Math.max(0, 25000 - since));
+
     this.whisperTimer = setTimeout(() => {
       this.whisperTimer = null;
-      this.say(pet.id, this.pickLine(lines, pet.id));
+      const base = this.pickLine(this.linesFor(pet.id), pet.id);
+      const spoken = isAfterglow
+        ? afterglowLine(base)
+        : cfg.humanize !== false
+          ? humanizeLine(base, Math.random, cfg.humanizeRate)
+          : base;
+      this.say(pet.id, spoken, base);
+      if (!isAfterglow && !late && Math.random() < clampUnit(cfg.afterglowChance, 0.18)) {
+        this.afterglow = true;
+        this.afterglowPet = pet.id;
+      }
       this.scheduleWhisper();
     }, waitMs);
     // 别让定时器把进程钉住（窗口全关时 node 仍能退出）
@@ -465,22 +560,23 @@ class PetHost {
   }
 
   /**
-   * 抽一句台词（尽量不与这只宠物上一句重复）。
+   * 抽一句台词：避开这只宠物最近说过的 8 句（原来只避上一句，几轮内就会复读）。
+   * 记录交给 say → noteSaid，避免加过口癖的文本污染台词池比对。
    * @param {string[]} lines
    * @param {string} [petId] 传了就按角色分别去重
+   * @param {() => number} [rnd] 可注入随机源（自测）
    * @returns {string}
    */
-  pickLine(lines, petId) {
+  pickLine(lines, petId, rnd) {
     if (lines.length === 1) return lines[0];
+    const R = typeof rnd === 'function' ? rnd : Math.random;
     const key = petId || '_';
-    const last = this.whisperLastByPet[key] || this.whisperLast || '';
+    const recent = this.recentByPet[key] || [];
     let pick = lines[0];
-    for (let i = 0; i < 6; i += 1) {
-      pick = lines[Math.floor(Math.random() * lines.length)];
-      if (pick !== last) break;
+    for (let i = 0; i < 12; i += 1) {
+      pick = lines[Math.floor(R() * lines.length)];
+      if (!recent.includes(pick)) break;
     }
-    this.whisperLastByPet[key] = pick;
-    this.whisperLast = pick;
     return pick;
   }
 
@@ -640,4 +736,7 @@ class PetHost {
   }
 }
 
-module.exports = { PetHost, ROUTE_PREFIX, DEFAULT_PHYSICS };
+module.exports = {
+  PetHost, ROUTE_PREFIX, DEFAULT_PHYSICS,
+  humanizeLine, afterglowLine, clampUnit,
+};

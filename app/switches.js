@@ -33,9 +33,10 @@ const DEFS = [
   { key: 'wander', label: '主动走动', hint: '待机时自己走动、东张西望' },
   { key: 'drag', label: '可拖拽', hint: '能拎起来拖动、甩出去' },
   { key: 'posMemory', label: '记住位置', hint: '下次启动回到上次落点（关掉即回配置角落）' },
-  // 场景感知：周期性观察屏幕并碎碎念。默认关闭——涉及屏幕内容读取，隐私优先，
-  // 必须用户主动打开；开启后屏角会显示「👁 观察中」角标，且数据默认不出本机（见配置 smart.scene）。
-  { key: 'scene', label: '场景感知', hint: '观察屏幕内容并碎碎念（默认不联网，详见配置 smart.scene）' },
+  // 场景感知 v2：默认零截屏，只按系统空闲状态做久坐 / 深夜 / 离开回来提醒。
+  // 默认关闭，必须用户主动打开；开启后屏角显示「👁 状态感知」角标。
+  // 想让它截屏识别画面，需在配置里把 smart.scene.contentAware 置 true（见 smart.scene 注释）。
+  { key: 'scene', label: '场景感知', hint: '久坐 / 深夜 / 离开回来提醒，默认零截屏（详见配置 smart.scene）' },
 ];
 
 const KEYS = DEFS.map((d) => d.key);

@@ -298,12 +298,23 @@ function startLoops() {
   if (loopsStarted) return;
   loopsStarted = true;
 
-  // 统一轮询：1s 一拍（余额数据由 host 定时器刷新后写进 S，这里只读）
+  // 统一轮询：可见时 2s 一拍（前端动作会 pollStateNow 立刻补一拍，感知不到延迟）；
+  // 全隐藏时**完全不拉 /state**，只留 10s 一次的「醒了没」检查。
+  // 原来 1s × 3 窗口 = 3 次/秒 HTTP + JSON 解析，显示态也白烧，隐藏态更是纯浪费。
+  const visibleNow = () => !(window.__yangbiaoDebug && window.__yangbiaoDebug.windowVisible === false);
   const stateLoop = async () => {
-    await pollStateOnce();
-    setTimeout(() => void stateLoop(), 1000);
+    const visible = visibleNow();
+    if (visible) await pollStateOnce();
+    setTimeout(() => void stateLoop(), visible ? 2000 : 10000);
   };
   void stateLoop();
+
+  // 恢复显示的瞬间立刻补一拍：隐藏期间 host 写的 say / anim 叶子不会被漏掉
+  if (window.petBridge && window.petBridge.onVisible) {
+    window.petBridge.onVisible((visible) => {
+      if (visible) pollStateNow();
+    });
+  }
 
   // 健康监控心跳：每 3s 上报一次"我还活着"，主进程据此判定卡死/崩溃（见 health-monitor.js）
   const hb = setInterval(() => {
@@ -321,8 +332,13 @@ function startLoops() {
 function showSceneLine(payload) {
   const text = payload && typeof payload.text === 'string' ? payload.text.trim() : '';
   if (!text) return;
+  // 主进程已按「在场且开了 scene」筛过目标；这里再按 petId 定向，
+  // 避免同一渲染端挂多只宠物时一起弹气泡。老 payload 没有 petId 则保持全弹。
+  const only = payload && typeof payload.petId === 'string' ? payload.petId : null;
   for (const s of sprites) {
-    if (s && typeof s.showWhisper === 'function') s.showWhisper(text, '');
+    if (!s || typeof s.showWhisper !== 'function') continue;
+    if (only && s.pet && s.pet.id && s.pet.id !== only) continue;
+    s.showWhisper(text, '');
   }
   if (payload && payload.speak === true) speakText(text);
 }

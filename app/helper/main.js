@@ -646,16 +646,34 @@ function createPetWindows() {
     //
     // 唯一不可自行决定的事：**渲染端正拿着鼠标输入时不得翻回穿透**（见 inputBusy）。
     // 本进程无从判断这件事——光看光标位置与窗口位移分不清"拖拽跟手"和"漫游/抛掷"，所以由渲染端上报。
-    const pointerTimer = setInterval(() => {
-      if (pointerFallbackPaused || win.isDestroyed()) return;
-      const b = win.getBounds();
-      if (b.width < 8 || b.height < 8) return; // 尺寸还没落定（renderer 首帧上报前）
-      const ignoring = windowIgnore.get(win.id) !== false;
-      const next = decideWindowIgnore(b, screen.getCursorScreenPoint(), ignoring, inputBusy.get(win.id) === true);
-      if (next !== ignoring) setWindowIgnore(win, next);
-    }, POINTER_POLL_MS);
+    // 指针命中判定：光标靠近窗口时保持 60ms 跟手，远离时降到 220ms。
+    // 原来固定 60ms × 3 窗口 ≈ 50 次/秒 Win32 调用，绝大多数时候光标根本不在宠物附近；
+    // 隐藏态原本也照跑。现在隐藏直接不排判定，显示态按距离自适应，靠近时手感不变。
+    const POINTER_FAR_MS = 220;
+    const POINTER_NEAR_PAD = 120;
+    let pointerTimer = null;
+    let pointerStopped = false;
+    const pointerTick = () => {
+      if (pointerStopped || win.isDestroyed()) return;
+      let delay = POINTER_FAR_MS;
+      if (!pointerFallbackPaused && win.isVisible()) {
+        const b = win.getBounds();
+        if (b.width >= 8 && b.height >= 8) { // 尺寸还没落定（renderer 首帧上报前）跳过
+          const p = screen.getCursorScreenPoint();
+          const near = p.x >= b.x - POINTER_NEAR_PAD && p.x <= b.x + b.width + POINTER_NEAR_PAD &&
+            p.y >= b.y - POINTER_NEAR_PAD && p.y <= b.y + b.height + POINTER_NEAR_PAD;
+          delay = near ? POINTER_POLL_MS : POINTER_FAR_MS;
+          const ignoring = windowIgnore.get(win.id) !== false;
+          const next = decideWindowIgnore(b, p, ignoring, inputBusy.get(win.id) === true);
+          if (next !== ignoring) setWindowIgnore(win, next);
+        }
+      }
+      pointerTimer = setTimeout(pointerTick, delay);
+    };
+    pointerTimer = setTimeout(pointerTick, POINTER_POLL_MS);
     win.on('closed', () => {
-      clearInterval(pointerTimer);
+      pointerStopped = true;
+      if (pointerTimer) clearTimeout(pointerTimer);
       windows.delete(pet.id);
       lastRequestedBounds.delete(win.id);
       windowIgnore.delete(win.id);
