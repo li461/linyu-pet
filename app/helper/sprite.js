@@ -1288,9 +1288,12 @@ class PetSprite {
     // 独立包没有 DSH 的余额与对话服务，那两项不再出现；"说句话"不受 whisperEnabled 限制
     // （该字段只影响自动周期轮询，手动点一次总要给个回应）。
     const tools = [];
+    tools.push({ label: '说句话', action: 'whisper' });
+    // 今日 AI 额度到顶就悄悄不显示「聊一句」；到零点后闸门自动放行，入口自己回来。
+    // 判断函数由 events.js 挂在 window 上（sprite 先加载，运行时才调用，顺序无碍）。
+    const chatBlocked = typeof window.__yangbiaoChatBlocked === 'function' && window.__yangbiaoChatBlocked();
+    if (!chatBlocked) tools.push({ label: '聊一句', action: 'chat' });
     tools.push(
-      { label: '说句话', action: 'whisper' },
-      { label: '聊一句', action: 'chat' },
       { label: '互动图鉴', action: 'album' },
       { label: '回到初始位置', action: 'home' },
       // 按宠物显隐：只藏这一只，另一只照常。恢复点在托盘（「显示宠物」子菜单 +
@@ -1493,6 +1496,8 @@ class PetSprite {
   // 视频框右上角 ≠ 宠物右上角），取身体右上角，超出视口自动夹回（窗口右侧外扩区容纳）；
   // 弹窗是窗口内 DOM，期间整窗保持可交互（可点输入框），关闭后恢复命中区穿透。
   showChatFromMenu() {
+    // 额度到顶时菜单里已经没有这一项；这里再兜一层，防止旧菜单/脚本路径绕过
+    if (typeof window.__yangbiaoChatBlocked === 'function' && window.__yangbiaoChatBlocked()) return;
     if (this.chatClose) {
       this.chatClose();
       this.chatClose = null;

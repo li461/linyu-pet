@@ -2,9 +2,8 @@
 /**
  * 阳飙 · 智能化模块自测（无需 GUI / 网络）
  *
- * 用 mock 的 electron 拦截 require('electron')，直接对三个新模块的导出逻辑做单元级验证：
+ * 用 mock 的 electron 拦截 require('electron')，直接对各后台模块的导出逻辑做单元级验证：
  *   - resource-optimizer: pruneOwnTemp 的清理规则、run 不抛错
- *   - scene-watcher v2:    状态机 / 冷却 / 零截屏 / 可选内容识别 / computeStats / classify / lineFor
  *   - health-monitor:      loadConfig 合并、心跳超时告警、冷却、渲染崩溃上报、start/stop
  * 并附带对所有 app/*.js 做 node --check 语法校验、对 config 做 jsonc 解析校验。
  *
@@ -111,121 +110,8 @@ try {
 } catch (e) { runOk = false; console.log('  run/start error: ' + e); }
 check('resource-optimizer.run + start/stop 不抛错', runOk);
 
-// ---- 3) scene-watcher v2: 默认配置 / 状态机 / 冷却 / 零截屏 / 纯函数 ----
-section('3) scene-watcher v2 行为');
-const { SceneWatcher, computeStats, motionOf, classify, lineFor } = require('../app/scene-watcher');
-const sceneInst = new SceneWatcher({
-  app: {}, helperApi: { visibilityMap: () => ({}), petIds: () => [] },
-  configPath: path.join(ud, 'nope.config.jsonc'), readSwitches: () => ({}),
-});
-const cfgLoaded = sceneInst.loadConfig();
-check('SceneWatcher 可实例化', !!sceneInst);
-check('scene 默认 mode=heuristic', cfgLoaded.mode === 'heuristic');
-check('scene 默认 speak=false', cfgLoaded.speak === false);
-check('scene 默认 lines 非空 (' + (cfgLoaded.lines || []).length + ')', Array.isArray(cfgLoaded.lines) && cfgLoaded.lines.length > 0);
-check('scene 默认 vision.endpoint 为空（不联网）', cfgLoaded.vision && cfgLoaded.vision.endpoint === '');
-check('scene 默认 contentAware=false（零截屏）', cfgLoaded.contentAware === false);
-check('scene 默认 pollMs=30000', cfgLoaded.pollMs === 30000);
-check('无目标时 activeTargets 为空', Array.isArray(sceneInst.activeTargets()) && sceneInst.activeTargets().length === 0);
-let sceneStartOk = true;
-try { sceneInst.start(); sceneInst.stop(); } catch (e) { sceneStartOk = false; console.log('  scene start/stop error: ' + e); }
-check('SceneWatcher start/stop 不抛错', sceneStartOk);
-
-// 注入时钟 / 空闲源 / 截屏计数器，验证状态机完全不依赖真实时间
-let clock = 1700000000000;
-let idleSec = 0;
-let captures = 0;
-const sent = [];
-function mkWatcher() {
-  return new SceneWatcher({
-    app: {},
-    helperApi: {
-      visibilityMap: () => ({ p1: true }), petIds: () => ['p1'],
-      sendToPet: (id, ch, p) => sent.push({ id, ch, p }),
-    },
-    configPath: path.join(ud, 'scene.config.jsonc'),
-    readSwitches: () => ({ scene: true }),
-    now: () => clock,
-    powerMonitor: { getSystemIdleTime: () => idleSec, on: () => {}, removeListener: () => {} },
-    desktopCapturer: { getSources: async () => { captures += 1; return []; } },
-  });
-}
-function quietNight(w) { w.cfg.nightStartHour = 0; w.cfg.nightEndHour = 0; } // s==e → 恒不夜间
-
-const w1 = mkWatcher();
-w1.loadConfig();
-w1.cfg.cooldownMs = 0;
-w1.cfg.workBreakMs = 50 * 60000;
-quietNight(w1);
-captures = 0;
-sent.length = 0;
-w1.tick();
-check('contentAware=false 时 tick 完全不截屏', captures === 0);
-check('无事件时不刷屏（首轮零台词）', sent.length === 0);
-
-clock += 51 * 60000;
-sent.length = 0;
-w1.tick();
-check('连续工作超阈值触发久坐提醒', sent.some((x) => /51 分钟/.test(x.p.text)));
-sent.length = 0;
-w1.tick();
-check('同一工作段久坐只提醒一次', sent.length === 0);
-
-clock += 12 * 60000;
-idleSec = 720;
-w1.tick();
-check('长时间空闲进入 away 状态', w1.state === 'away');
-clock += 60000;
-idleSec = 0;
-sent.length = 0;
-w1.tick();
-check('离开回来带具体时长', sent.some((x) => /13 分钟/.test(x.p.text)));
-
-w1.cfg.cooldownMs = 300000;
-w1.state = 'away';
-w1.lastActiveAt = clock - 5 * 60000;
-clock += 1000;
-sent.length = 0;
-w1.tick();
-check('冷却期内不重复开口', sent.length === 0);
-
-const w2 = mkWatcher();
-w2.loadConfig();
-w2.cfg.cooldownMs = 0;
-w2.cfg.nightStartHour = 0;
-w2.cfg.nightEndHour = 24; // 全天算夜间
-sent.length = 0;
-w2.tick();
-check('深夜时段触发一次提醒', sent.some((x) => /还不睡|夜里/.test(x.p.text)));
-sent.length = 0;
-w2.tick();
-check('同一天深夜不重复提醒', sent.length === 0);
-
-const w3 = mkWatcher();
-w3.loadConfig();
-w3.cfg.contentAware = true;
-w3.cfg.contentIntervalMs = 60000;
-w3.cfg.workBreakMs = 99999999;
-quietNight(w3);
-captures = 0;
-w3.tick();
-check('contentAware=true 时才按需截屏', captures === 1);
-captures = 0;
-w3.tick();
-check('内容间隔内不重复截屏', captures === 0);
-
-// 纯函数
-const black = Buffer.alloc(160 * 90 * 4, 0);
-const st = computeStats(black, 160, 90);
-check('computeStats 全黑亮度为 0', st.brightness === 0);
-check('classify 全黑 → dark', classify(st) === 'dark');
-check('motionOf 相同小图为 0', motionOf(st.small, Float32Array.from(st.small)) === 0);
-check('lineFor 支持 {min} 模板变量', /51/.test(lineFor(
-  { linesByScene: { longWork: ['坐了 {min} 分钟'] }, lines: [] }, 'longWork', { min: 51 })));
-check('台词带 petId 定向投递', sent.length === 0 || sent.every((x) => x.p.petId === 'p1'));
-
-// ---- 4) health-monitor: 配置 / 告警 / 冷却 / 崩溃上报 / start-stop ----
-section('4) health-monitor 行为');
+// ---- 3) health-monitor: 配置 / 告警 / 冷却 / 崩溃上报 / start-stop ----
+section('3) health-monitor 行为');
 const { HealthMonitor } = require('../app/health-monitor');
 const cfgPath = path.join(tmp, 'user.config.jsonc');
 fs.writeFileSync(cfgPath, `{
@@ -296,20 +182,16 @@ hm3.lastBeat['pet1'] = Date.now() - 20000;
 hm3.check();
 check('isQuitting=true 时不弹窗', dialogCalls.length === 0);
 
-// ---- 5) 配置文件 jsonc 解析 ----
-section('5) config/default.config.jsonc 解析');
+// ---- 4) 配置文件 jsonc 解析 ----
+section('4) config/default.config.jsonc 解析');
 const { parseJsonc } = require('../app/jsonc');
 const realCfg = parseJsonc(fs.readFileSync(path.resolve(__dirname, '..', 'config', 'default.config.jsonc'), 'utf8'));
-check('smart.scene.lines 有 7 条', Array.isArray(realCfg.smart.scene.lines) && realCfg.smart.scene.lines.length === 7);
-check('smart.scene.mode=heuristic', realCfg.smart.scene.mode === 'heuristic');
-check('smart.scene.contentAware=false（默认零截屏）', realCfg.smart.scene.contentAware === false);
-check('smart.scene.pollMs=30000', realCfg.smart.scene.pollMs === 30000);
-check('smart.scene.linesByScene 存在', realCfg.smart.scene.linesByScene && typeof realCfg.smart.scene.linesByScene === 'object');
+check('smart.scene 已移除', realCfg.smart.scene === undefined);
 check('smart.health.openToolUrl 指向 360 官网', realCfg.smart.health.openToolUrl === 'https://www.360.cn/');
 check('smart.health.cooldownMs=600000', realCfg.smart.health.cooldownMs === 600000);
 
-// ---- 4b) health-monitor: silent 开关 ----
-section('4b) health-monitor.silent 开关');
+// ---- 5) health-monitor: silent 开关 ----
+section('5) health-monitor.silent 开关');
 // 注意：check() 内部会重新 loadConfig（从配置文件覆盖 this.cfg），所以 silent 必须写在配置里才生效
 const cfgPathSilent = path.join(tmp, 'user-silent.config.jsonc');
 fs.writeFileSync(cfgPathSilent, `{ "smart": { "health": { "enabled": true, "silent": true, "hangTimeoutMs": 15000 } } }`);
@@ -455,21 +337,6 @@ hp.recentByPet.p1 = [];
 hp.say('p1', '嗯，你好。', '你好。');
 check('say 用原文记去重', hp.recentByPet.p1.includes('你好。') && !hp.recentByPet.p1.includes('嗯，你好。'));
 
-const w4 = mkWatcher();
-w4.loadConfig();
-w4.cfg.cooldownMs = 0;
-const said = [];
-w4.onSay = (text, ids) => said.push({ text, ids });
-w4.sayRaw('测试台词', ['p1']);
-check('scene 说话会通知宿主去重', said.length === 1 && said[0].text === '测试台词' && said[0].ids[0] === 'p1');
-const w5 = mkWatcher();
-w5.loadConfig();
-w5.helperApi.visibilityMap = () => ({ p1: false, p2: false });
-let swCalls = 0;
-w5.readSwitches = () => { swCalls += 1; return { scene: true }; };
-w5.tick();
-check('全隐藏时 tick 不读开关表', swCalls === 0);
-
 // ---- 10) 互动记忆 / 本地对话 / 关系玩法 ----
 section('10) 记忆 / 对话 / 关系玩法');
 const { PetMemory, levelOfPoints } = require('../app/pet-memory');
@@ -577,6 +444,184 @@ check('config.play.jealousyClicks=5', rc2.play.jealousyClicks === 5);
 check('config.play 默认克制档 relay=0.025 / echo=0.05', rc2.play.relayChance === 0.025 && rc2.play.echoChance === 0.05);
 check('config.play.socialCooldownSec=300', rc2.play.socialCooldownSec === 300);
 check('config.play.autoHideSeek 默认关', rc2.play.autoHideSeek === false);
+
+// ---- 11) DeepSeek 对话（注入 fetch，不联网） ----
+section('11) DeepSeek 对话与角色卡');
+const { LlmChat, cleanReply, httpError, describeError } = require('../app/llm-chat');
+const { CARDS, systemPrompt, cardSummary, clampToCard } = require('../app/character-cards');
+const {
+  estimateCostCny, isPeak, canChat, addUsage, normalizeUsage, summary: usageSummary, dayKey,
+  availability, nextResetAt,
+} = require('../app/chat-budget');
+check('cleanReply 去掉加粗', cleanReply('**你好**') === '你好');
+check('cleanReply 去掉首尾引号', cleanReply('"在的。"') === '在的。');
+check('cleanReply 压成一行', cleanReply('第一行\n第二行') === '第一行 第二行');
+check('cleanReply 超长截断到 80 字', cleanReply('啊'.repeat(200)).length <= 81);
+check('httpError 401 → invalid-key', httpError(401) === 'invalid-key');
+check('httpError 429 → rate-limit', httpError(429) === 'rate-limit');
+check('httpError 500 → server-error', httpError(500) === 'server-error');
+check('describeError 给中文原因', /API Key/.test(describeError('invalid-key')));
+
+// 角色卡：三只齐全、各自不同、动态段可注入
+check('三张角色卡齐全', ['yangbiao', 'lingyu', 'yunyi'].every((id) => !!CARDS[id]));
+check('三只的说话上限不同（云逸最短）', CARDS.yunyi.speech.maxChars < CARDS.yangbiao.speech.maxChars &&
+  CARDS.yangbiao.speech.maxChars <= CARDS.lingyu.speech.maxChars);
+const pA = systemPrompt('yangbiao', { level: '亲近', address: '小伙伴', mood: 1, gapMinutes: 180, hour: 15, chats: 12 });
+const pB = systemPrompt('lingyu', { level: '亲近', address: '小伙伴', mood: 1, gapMinutes: 180, hour: 15, chats: 12 });
+const pC = systemPrompt('yunyi', { level: '亲近', address: '小伙伴', mood: -1, gapMinutes: 180, hour: 23, chats: 0 });
+check('角色卡写入身份与外观', /阳飙/.test(pA) && /红蓝双色/.test(pA));
+check('不同角色的 prompt 不串味', pA !== pB && /薄荷绿/.test(pB) && !/薄荷绿/.test(pA));
+check('关系阶段写进 prompt', /亲近/.test(pA) && /小伙伴/.test(pA));
+check('久别时长写进 prompt', /3 小时没见/.test(pA));
+check('深夜提示只在夜间出现', /深夜/.test(pC) && !/深夜/.test(pA));
+check('负数心情按角色卡演法走', /有点闷/.test(pC));
+check('角色卡明确禁止自称 AI', /不要提 AI/.test(pA));
+check('角色卡写明不会控制电脑', /不能打开网页/.test(pA));
+check('clampToCard 按云逸 18 字收口', clampToCard('yunyi', '这句话明显超过了十八个字还在继续往下说').length <= 19);
+check('clampToCard 短句原样返回', clampToCard('yunyi', '嗯。好。') === '嗯。好。');
+const cardSum = cardSummary('lingyu');
+check('cardSummary 只给展示字段', cardSum.name === '凌宇' && cardSum.species.includes('狐狸') && !('bond' in cardSum));
+
+// 成本闸门：价格 / 峰谷 / 条数 / 预算 / 跨天
+const offPeak = Date.parse('2026-11-28T11:00:00Z');   // 周六 19:00 北京时间
+const peakMon = Date.parse('2026-11-30T01:30:00Z');   // 周一 09:30 北京时间
+const noonMon = Date.parse('2026-11-30T04:30:00Z');   // 周一 12:30 北京时间
+check('isPeak 周六晚 = 空闲', isPeak(offPeak) === false);
+check('isPeak 周一 09:30 = 高峰', isPeak(peakMon) === true);
+check('isPeak 周一 12:30 = 空闲', isPeak(noonMon) === false);
+check('空闲价 1M 输入 + 1M 输出 = ¥5', estimateCostCny({ prompt_tokens: 1e6, completion_tokens: 1e6 }, 'deepseek-flash', offPeak).costCny === 5);
+check('高峰同量 = ¥10', estimateCostCny({ prompt_tokens: 1e6, completion_tokens: 1e6 }, 'deepseek-flash', peakMon).costCny === 10);
+check('缓存命中按 ¥0.02/M', estimateCostCny({ prompt_tokens: 1e6, prompt_cache_hit_tokens: 1e6 }, 'deepseek-flash', offPeak).costCny === 0.02);
+check('v4-pro 单价更高', estimateCostCny({ prompt_tokens: 1e6, completion_tokens: 1e6 }, 'deepseek-v4-pro', offPeak).costCny === 18);
+const budgetCfg = { dailyMessageLimit: 2, dailyBudgetCny: 1, minIntervalMs: 1200 };
+const u0 = normalizeUsage(null, offPeak);
+check('初始用量放行', canChat(u0, budgetCfg, offPeak).ok === true);
+const uLimit = addUsage(u0, { messages: 2, costCny: 0.004 }, offPeak);
+check('达到每日条数被拦', canChat(uLimit, budgetCfg, offPeak).reason === 'daily-limit');
+const uBudget = addUsage(u0, { messages: 1, costCny: 1.1 }, offPeak);
+check('达到每日预算被拦', canChat(uBudget, budgetCfg, offPeak).reason === 'daily-budget');
+const uFast = addUsage(u0, { messages: 1, costCny: 0.002 }, offPeak);
+check('间隔太短被拦', canChat(uFast, budgetCfg, offPeak + 1000).reason === 'too-fast');
+check('间隔够了放行', canChat(uFast, budgetCfg, offPeak + 1300).ok === true);
+check('跨天自动清零', normalizeUsage(uLimit, offPeak + 86400000).messages === 0);
+check('用量摘要给 UI', usageSummary(uLimit, budgetCfg, offPeak).messages === 2 && usageSummary(uLimit, budgetCfg, offPeak).limit === 2);
+check('dayKey 是本地自然日', /^\d{4}-\d{2}-\d{2}$/.test(dayKey(offPeak)));
+
+// 入口闸门：到顶隐藏 / 零点恢复
+check('未到顶时聊天入口可用', availability(u0, budgetCfg, offPeak).available === true);
+check('到条数上限后入口隐藏', availability(uLimit, budgetCfg, offPeak).available === false &&
+  availability(uLimit, budgetCfg, offPeak).reason === 'daily-limit');
+check('到预算上限后入口隐藏', availability(uBudget, budgetCfg, offPeak).available === false &&
+  availability(uBudget, budgetCfg, offPeak).reason === 'daily-budget');
+const resetAt = nextResetAt(offPeak);
+check('resetAt 是下一个本地零点', resetAt > offPeak && new Date(resetAt).getHours() === 0 &&
+  new Date(resetAt).getMinutes() === 0);
+check('零点后入口自动恢复', availability(uLimit, budgetCfg, resetAt + 1000).available === true);
+// 边界：23:59:59 发布时 resetAt 必须落在次日零点；availability 永远不能返回 0/过期时间，
+// 否则渲染端「available=false + resetAt=0」会把入口永久藏住（events.js 另有本地兜底）。
+const nearMidnight = new Date(2026, 10, 28, 23, 59, 59, 400).getTime();
+const nextMidnight = nextResetAt(nearMidnight);
+check('23:59:59 的 resetAt 是次日零点', new Date(nextMidnight).getDate() === new Date(nearMidnight).getDate() + 1 &&
+  new Date(nextMidnight).getHours() === 0 && new Date(nextMidnight).getMinutes() === 0);
+check('availability 的 resetAt 始终在未来', availability(uLimit, budgetCfg, nearMidnight).resetAt > nearMidnight);
+check('跨过 resetAt 一毫秒即放行', availability(uLimit, budgetCfg, nextMidnight + 1).available === true);
+
+const llmNoKey = new LlmChat({ getApiKey: () => '' });
+check('无 key 时 configured=false', llmNoKey.configured() === false);
+check('无 key 直接返回 no-key', (await llmNoKey.reply('yangbiao', '在吗', {}, { source: 'chat' })).error === 'no-key');
+
+let lastReq = null;
+const okFetch = async (url, init) => {
+  lastReq = { url, body: JSON.parse(init.body), auth: init.headers.authorization };
+  return {
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({
+      model: 'deepseek-flash',
+      usage: { prompt_tokens: 1000, completion_tokens: 50, prompt_cache_hit_tokens: 400 },
+      choices: [{ message: { content: '**在。**\n别吵。' } }],
+    }),
+  };
+};
+const llm = new LlmChat({
+  getApiKey: () => 'sk-test-1234567890',
+  fetch: okFetch,
+  cfg: { historyTurns: 2 },
+  now: () => offPeak,
+});
+const r1 = await llm.reply('yangbiao', '在吗', { name: '阳飙', level: '眼熟', address: '你', moodWord: '还行' }, { source: 'chat' });
+check('成功回复被清洗成一句', r1.ok === true && r1.text === '在。 别吵。');
+check('请求走 DeepSeek 端点', /api\.deepseek\.com/.test(lastReq.url));
+check('请求带 Bearer key', lastReq.auth === 'Bearer sk-test-1234567890');
+check('请求带角色 system prompt', lastReq.body.messages[0].role === 'system' && /阳飙/.test(lastReq.body.messages[0].content));
+check('system prompt 用上完整角色卡', /红蓝双色/.test(lastReq.body.messages[0].content) && /语气示例/.test(lastReq.body.messages[0].content));
+check('请求模型为 deepseek-flash', lastReq.body.model === 'deepseek-flash');
+check('默认关闭思维链（省钱且快）', lastReq.body.thinking && lastReq.body.thinking.type === 'disabled');
+check('输出上限压到 80 token', lastReq.body.max_tokens === 80);
+check('按 usage 估算成本（空闲价）', r1.costCny > 0.0007 && r1.costCny < 0.0009 && r1.peak === false);
+
+// 仅聊天硬约束：不传 source 一律拒绝
+const llmOnly = new LlmChat({ getApiKey: () => 'sk-x', fetch: okFetch, now: () => offPeak });
+check('非聊天来源拒绝调用 AI', (await llmOnly.reply('p', 'hi')).error === 'not-chat');
+check('显式 chat 来源才放行', (await llmOnly.reply('p', 'hi', {}, { source: 'chat' })).ok === true);
+
+// 输入截断：500 字只发 200 字
+const llmTrim = new LlmChat({ getApiKey: () => 'sk-x', fetch: okFetch, cfg: { maxInputChars: 200 }, now: () => offPeak });
+await llmTrim.reply('p', '字'.repeat(500), {}, { source: 'chat' });
+const sentUser = lastReq.body.messages[lastReq.body.messages.length - 1];
+check('超长输入按 maxInputChars 截断', sentUser.content.length === 200);
+
+// 历史 TTL：隔太久自动忘掉上一段
+let ttlClock = offPeak;
+const llmTtl = new LlmChat({
+  getApiKey: () => 'sk-x',
+  fetch: okFetch,
+  cfg: { historyTurns: 3, historyTtlMinutes: 1 },
+  now: () => ttlClock,
+});
+await llmTtl.reply('p', '第一句', {}, { source: 'chat' });
+check('首轮后历史有 2 条', llmTtl.history.get('p').length === 2);
+ttlClock += 61000;
+await llmTtl.reply('p', '第二句', {}, { source: 'chat' });
+check('超过 TTL 清空旧上下文', llmTtl.history.get('p').length === 2);
+ttlClock += 1000;
+await llmTtl.reply('p', '第三句', {}, { source: 'chat' });
+check('TTL 内继续累积', llmTtl.history.get('p').length === 4);
+
+const llm401 = new LlmChat({
+  getApiKey: () => 'sk-x',
+  fetch: async () => ({ ok: false, status: 401, text: async () => 'unauthorized' }),
+});
+check('401 映射 invalid-key', (await llm401.reply('p', 'hi', {}, { source: 'chat' })).error === 'invalid-key');
+
+const llmTimeout = new LlmChat({
+  getApiKey: () => 'sk-x',
+  fetch: async () => { const e = new Error('aborted'); e.name = 'AbortError'; throw e; },
+});
+check('中断映射 timeout', (await llmTimeout.reply('p', 'hi', {}, { source: 'chat' })).error === 'timeout');
+
+const llmH = new LlmChat({ getApiKey: () => 'sk-x', fetch: okFetch, cfg: { historyTurns: 1 } });
+await llmH.reply('p1', 'a', {}, { source: 'chat' });
+await llmH.reply('p1', 'b', {}, { source: 'chat' });
+await llmH.reply('p1', 'c', {}, { source: 'chat' });
+check('历史按 historyTurns 裁剪', llmH.history.get('p1').length === 2);
+
+check('config.chat.model=deepseek-flash（旧模型已下线）', rc2.chat && rc2.chat.model === 'deepseek-flash');
+check('config.chat.thinking=false（默认关思维链）', rc2.chat && rc2.chat.thinking === false);
+check('config.chat.onlyOnChat=true（仅聊天）', rc2.chat && rc2.chat.onlyOnChat === true);
+check('config.chat.maxTokens=80', rc2.chat && rc2.chat.maxTokens === 80);
+check('config.chat.historyTurns=3', rc2.chat && rc2.chat.historyTurns === 3);
+check('config.chat.dailyMessageLimit=200', rc2.chat && rc2.chat.dailyMessageLimit === 200);
+check('config.chat.dailyBudgetCny=1', rc2.chat && rc2.chat.dailyBudgetCny === 1);
+check('config.chat.minIntervalMs=1200', rc2.chat && rc2.chat.minIntervalMs === 1200);
+check('config.chat.endpoint 指向 deepseek', /api\.deepseek\.com/.test(rc2.chat.endpoint));
+
+const ctxA = play.contextFor('a');
+check('contextFor 带角色名', ctxA.name === '甲');
+check('contextFor 带关系阶段', typeof ctxA.level === 'string' && ctxA.level.length > 0);
+const ptsBefore = mem2.points('a');
+play.noteChat('a');
+check('noteChat 会涨积分', mem2.points('a') > ptsBefore);
 
 // ---- 清理 ----
 

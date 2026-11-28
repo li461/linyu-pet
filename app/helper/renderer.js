@@ -84,8 +84,6 @@ function applySwitchesToSprites(sw) {
   switches = sw && typeof sw === 'object' ? sw : {};
   if (window.__yangbiaoDebug) window.__yangbiaoDebug.switches = switches;
   applySoundSwitch(switches);
-  // 场景感知角标：「👁 状态感知」——开场景感知时显示，关掉即隐藏（让"它在看屏幕"对用户始终可见）
-  updateObserveBadge(switches.scene === true);
   for (const s of sprites) s.applySwitches(switches);
 }
 
@@ -144,29 +142,6 @@ function injectAssets() {
   const menuStyle = document.createElement('style');
   menuStyle.textContent = S.MENU_CSS;
   document.head.appendChild(menuStyle);
-  // 场景感知角标样式：「👁 状态感知」——开启场景感知时显示，提示用户桌宠正在看屏幕（透明化）
-  const observeStyle = document.createElement('style');
-  observeStyle.textContent =
-    '.pet-observe-badge{position:absolute;top:2px;right:6px;font-size:11px;line-height:1;color:#9fe9ff;' +
-    'opacity:.72;pointer-events:none;user-select:none;text-shadow:0 1px 2px #000;letter-spacing:1px;z-index:5}';
-  document.head.appendChild(observeStyle);
-}
-
-/** 「👁 状态感知」角标：开场景感知时显示，关掉即隐藏（让"它在看屏幕"这件事对用户始终可见） */
-let observeBadge = null;
-function updateObserveBadge(on) {
-  if (!rootEl) return;
-  if (on) {
-    if (!observeBadge) {
-      observeBadge = document.createElement('div');
-      observeBadge.className = 'pet-observe-badge';
-      observeBadge.textContent = '👁 状态感知';
-      rootEl.appendChild(observeBadge);
-    }
-    observeBadge.style.display = '';
-  } else if (observeBadge) {
-    observeBadge.style.display = 'none';
-  }
 }
 
 // 逐项开关热更新：主进程改了哪只就只推给哪只（payload = {petId, switches}）。

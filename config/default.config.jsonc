@@ -181,6 +181,42 @@
     "absentMinutes": 480
   },
 
+  // ===================== AI 对话（可选，只在主动聊天时调用） =====================
+  // 不填 API Key 时，「聊一句」走本地关键词引擎：离线、固定台词、零延迟。
+  // 填了之后会真的请求 DeepSeek，按角色性格回话；网络失败 / key 失效会自动回退本地。
+  // **AI 只在「聊一句」里调用**：碎碎念、点击回应、待机、捉迷藏全部走本地，一分钱不花。
+  //
+  // key 不放这里，而是存到 state.json 的 chat.apiKey——配置文件是给人看和分享的，
+  // 不该出现明文密钥。填法：右键宠物 →「聊一句」→ 弹窗右下角齿轮 → 粘贴 → 保存。
+  "chat": {
+    "provider": "deepseek",
+    // DeepSeek 开放平台（https://platform.deepseek.com）的对话接口
+    "endpoint": "https://api.deepseek.com/chat/completions",
+    // deepseek-flash = 2026-09 起的主力模型（旧 deepseek-chat / deepseek-reasoner 已下线，别再用）。
+    // 想更强可改 deepseek-v4-pro（更慢、单价约 4.5 倍）。按 token 从 DeepSeek 余额扣费，
+    // 不填 key 时完全离线、不产生任何费用。
+    "model": "deepseek-flash",
+    "temperature": 1.1,
+    // 输出上限：角色卡一句最多 30 字，80 token 足够。调大只会给意外长回复留空间
+    "maxTokens": 80,
+    "timeoutMs": 20000,
+    // V4.1 Flash 默认开思维链；桌宠只要一句口语，开着会先烧推理 token（又慢又贵），默认关。
+    // 想做复杂问答再改 true（延迟会从 1 秒级涨到十几秒）。
+    "thinking": false,
+    // 只记最近 3 轮；隔 30 分钟没聊就清空，避免旧上下文继续当输入计费
+    "historyTurns": 3,
+    "historyTtlMinutes": 30,
+    // 单条输入最多 200 字（粘长文会被截断，桌宠也不需要）
+    "maxInputChars": 200,
+    // 仅聊天：只有你主动发消息才调用 AI。碎碎念 / 点击 / 待机 / 捉迷藏全部本地，零费用
+    "onlyOnChat": true,
+    // 成本硬闸门：每天最多 200 条、估算 ¥1；两次请求至少隔 1.2 秒。
+    // 超出后自动改用本地台词，不弹错、不继续扣费；跨天自动清零。
+    "dailyMessageLimit": 200,
+    "dailyBudgetCny": 1,
+    "minIntervalMs": 1200
+  },
+
   // ===================== 碎碎念 =====================
   "whisper": {
     "enabled": true,
@@ -313,10 +349,6 @@
 
   // ===================== 智能模块（透明 / 可选 / 应用层）====================
   // 对应"提升智能化"需求的**合规等价实现**。红线：不挂内核钩子、不静默安装任何第三方软件、不动系统盘。
-  //   · 场景感知（scene）：默认关闭（在开关里打开），开启后屏角显示「👁 状态感知」角标。
-  //     默认零截屏：只读系统空闲状态，在离开回来 / 久坐 / 深夜 / 解锁唤醒时说具体的话。
-  //     想让它看懂屏幕需把 contentAware 置 true（低频截小图、本地分类，不存图不 OCR）；
-  //     只有 contentAware=true 且填了 vision.endpoint + 自己的 key 才联网，且只发往该端点。
   //   · 后台异常响应（health）：只监控桌宠自身健康，异常时弹窗提醒并给「去官网自己看」的入口，
   //     绝不自动下载/静默安装（自动下载+静默安装行为已被明确拒绝）。silent=true 可改为完全静默。
   //   · 资源优化（resource）：周期性清自己的会话缓存/临时文件/旧日志、尽力 GC，不碰系统级资源
@@ -327,53 +359,6 @@
   // 异常处理总原则：所有后台模块循环体均 try/catch 静默跳过；全局 uncaughtException/unhandledRejection
   // 不弹窗、不打扰用户（仅 YANGBIAO_VERBOSE=1 时写内部日志），确保用户无感知。
   "smart": {
-    // 场景感知 v2：默认零截屏，只在状态跃迁 / 达到阈值时说有用的话（气泡 + 合成音）
-    "scene": {
-      // 状态轮询间隔（毫秒）。只是读一次系统空闲计数器，不截屏、不读配置、不联网
-      "pollMs": 30000,
-      // 多久没操作算「暂时没在用」/「离开」
-      "idleMs": 120000,
-      "awayMs": 600000,
-      // 连续工作多久提醒一次（默认 50 分钟）
-      "workBreakMs": 3000000,
-      // 两句话之间的最小间隔，避免连续事件刷屏
-      "cooldownMs": 300000,
-      // 深夜时段（含头不含尾），每个自然日最多提醒一次
-      "nightStartHour": 23,
-      "nightEndHour": 6,
-      // 是否允许截屏识别屏幕内容。默认 false —— v1 卡顿的根源，默认彻底不碰。
-      // 置 true 后也只在 contentIntervalMs 到了才截一张 96×54 小图做本地分类，
-      // 且只在画面类别变化时开口；不存图、不 OCR、默认不联网。
-      "contentAware": false,
-      "contentIntervalMs": 600000,
-      "thumbnailW": 96,
-      "thumbnailH": 54,
-      // 'heuristic' = 纯本地；'vision' = 内容识别时把小图发给下方 endpoint
-      "mode": "heuristic",
-      // 是否用浏览器 TTS 念出来（默认关：只弹气泡 + 合成音）
-      "speak": false,
-      // 视觉模型（可选）：只有 contentAware=true 且填了 endpoint 才会发往这一个地址
-      "vision": {
-        "endpoint": "",
-        "model": "gpt-4o-mini",
-        "apiKey": "",
-        "prompt": "用一句话描述屏幕当前内容，中文，20字以内，不要标点。"
-      },
-      // 兜底台词池（7 条；正常按下方分类台词走，可自由增删）
-      "lines": [
-        "我在呢，你忙你的。",
-        "有事儿就点我一下。",
-        "屏幕还亮着，我陪你。",
-        "这会儿安静，我也发会儿呆。",
-        "不用管我，我看着就好。",
-        "你忙完记得伸个懒腰。",
-        "我在这儿，随时都在。"
-      ],
-      // 按场景自定义台词，支持 {min} / {hh} / {mm} 变量；留空则用内建台词。
-      // 可用 key：back / backLate / longWork / lateNight / unlock / resume /
-      //          contentCode / contentDoc / contentVideo / contentImage / contentDark / contentOther
-      "linesByScene": {}
-    },
     // 后台异常响应（透明版）：只监控桌宠自身，异常时提醒用户，绝不自动下载/安装
     "health": {
       "enabled": true,

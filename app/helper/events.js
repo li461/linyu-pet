@@ -218,6 +218,44 @@ function applyBalanceNotice(state, explicit) {
 // 各功能逐个接入，旧的独立轮询循环随迁随删。
 let stateBaseline = null;
 
+/**
+ * 聊天入口闸门：host 在 sections.chatUsage 里写 {available, resetAt, messages, limit}。
+ * 到每日上限时右键菜单直接不显示「聊一句」，不弹提示；到本地零点后即使 host 的 state
+ * 还没刷新，这里也按 resetAt 自动放行，入口自己回来。
+ */
+const chatGate = { available: true, reason: '', resetAt: 0, messages: 0, limit: 0 };
+window.__yangbiaoChatGate = chatGate;
+window.__yangbiaoChatBlocked = () =>
+  chatGate.available === false && !(chatGate.resetAt > 0 && Date.now() >= chatGate.resetAt);
+
+/** 下一个本地零点。仅作兜底：host 正常时会把 resetAt 一起发下来 */
+function nextLocalMidnight(t) {
+  const d = new Date(t);
+  d.setHours(24, 0, 0, 0);
+  return d.getTime();
+}
+
+function applyChatUsageLeaf(leaf) {
+  const d = leaf && leaf.data;
+  if (!d || typeof d !== 'object') {
+    chatGate.available = true;
+    chatGate.reason = '';
+    chatGate.resetAt = 0;
+    return;
+  }
+  const now = Date.now();
+  const raw = Number(d.resetAt);
+  // resetAt 缺失/非法时自己算一个，避免「available=false + resetAt=0」把入口永久藏住；
+  // 时钟被回拨时 raw 可能异常远，超过 26 小时一律按本地零点重新算（正常值必在 24 小时内）。
+  chatGate.resetAt = Number.isFinite(raw) && raw > 0 && raw - now <= 26 * 3600000
+    ? raw
+    : nextLocalMidnight(now);
+  chatGate.available = d.available !== false;
+  chatGate.reason = typeof d.reason === 'string' ? d.reason : '';
+  chatGate.messages = Number(d.messages) || 0;
+  chatGate.limit = Number(d.limit) || 0;
+}
+
 /** 余额叶子 → 展示（成功播档位动画 + 气泡；不可用按 shared 判定弹文字说明） */
 function applyBalanceLeaf(leaf) {
   const hit = S.readBalance(leaf);
@@ -270,11 +308,14 @@ async function pollStateOnce() {
     if (!s) return;
     if (stateBaseline === null) {
       stateBaseline = S.flattenCounters(s); // 首拉：只记基线，不渲染（避免启动/重载时重放旧气泡）
+      // 基线里也要读一次聊天额度：启动时就已到上限的话，入口要立刻隐藏
+      if (s.sections && s.sections.chatUsage) applyChatUsageLeaf(s.sections.chatUsage);
       return;
     }
     for (const change of S.takeChanged(s, stateBaseline)) {
       if (change.leaf.data === null) continue;
       if (change.path === 'sections.balance') applyBalanceLeaf(change.leaf);
+      else if (change.path === 'sections.chatUsage') applyChatUsageLeaf(change.leaf);
       else if (change.path === 'sections.workStatus') applyWorkStatusLeaf(change.leaf);
       else if (change.path.startsWith('pets.') && change.path.endsWith('.say')) {
         // 宠物 id **允许含点号**：按前缀/后缀切片，绝不 split('.')
@@ -324,41 +365,3 @@ function startLoops() {
   if (hb.unref) hb.unref();
 }
 
-/**
- * 场景感知台词落地：主进程把分析出的一句发下来，复用碎碎念通道（气泡 + 合成音）。
- * speak=true 时再用浏览器 TTS 念出来（可选，默认关，见配置 smart.scene.speak）。
- * @param {{text?: string, speak?: boolean}} payload
- */
-function showSceneLine(payload) {
-  const text = payload && typeof payload.text === 'string' ? payload.text.trim() : '';
-  if (!text) return;
-  // 主进程已按「在场且开了 scene」筛过目标；这里再按 petId 定向，
-  // 避免同一渲染端挂多只宠物时一起弹气泡。老 payload 没有 petId 则保持全弹。
-  const only = payload && typeof payload.petId === 'string' ? payload.petId : null;
-  for (const s of sprites) {
-    if (!s || typeof s.showWhisper !== 'function') continue;
-    if (only && s.pet && s.pet.id && s.pet.id !== only) continue;
-    s.showWhisper(text, '');
-  }
-  if (payload && payload.speak === true) speakText(text);
-}
-
-/** 浏览器 TTS（可选配音；环境不支持或出错都静默跳过，绝不抛） */
-function speakText(text) {
-  try {
-    if (!window.speechSynthesis) return;
-    const u = new SpeechSynthesisUtterance(text);
-    u.lang = 'zh-CN';
-    u.rate = 1;
-    u.pitch = 1;
-    window.speechSynthesis.cancel();
-    window.speechSynthesis.speak(u);
-  } catch {
-    /* 不支持 TTS 就不念 */
-  }
-}
-
-// 场景台词通道（与 onSwitches / onVisible 同一个挂载点，模块加载即注册一次）
-if (window.petBridge && window.petBridge.onSceneSay) {
-  window.petBridge.onSceneSay((payload) => showSceneLine(payload));
-}

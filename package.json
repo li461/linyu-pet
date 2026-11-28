@@ -1,11 +1,11 @@
 {
   "name": "yangbiao",
-  "productName": "阳飙",
+  "productName": "凌宇的桌宠",
   "version": "0.3.6",
-  "description": "阳飙 —— 一只住在桌面上的灰白翼狐。透明置顶、可拖拽甩动、自己走动、会碎碎念。独立运行，不依赖任何宿主。",
+  "description": "凌宇的桌宠 —— 阳飙 / 凌宇 / 云逸三只兽人桌宠。透明置顶、可拖拽甩动、自己走动、会碎碎念，可接入 DeepSeek 真人对答。独立运行，不依赖任何宿主。",
   "main": "app/main.js",
   "license": "MIT",
-  "author": "阳飙桌宠项目",
+  "author": "凌宇的桌宠项目",
   "private": true,
   "keywords": [
     "desktop-pet",

@@ -35,7 +35,7 @@ function createTray(deps) {
   const iconPath = path.join(deps.appRoot, 'assets', 'icon.png');
   const icon = nativeImage.createFromPath(iconPath);
   tray = new Tray(icon.isEmpty() ? nativeImage.createEmpty() : icon.resize({ width: 20, height: 20 }));
-  tray.setToolTip('阳飙 · 桌宠');
+  tray.setToolTip('凌宇的桌宠');
   tray.on('click', () => toggleVisible(deps));
   refresh(deps);
   return tray;
@@ -162,10 +162,10 @@ function refresh(deps) {
   const hiddenCount = petList.length - petList.filter(isShown).length;
   tray.setToolTip(
     hiddenCount === 0
-      ? '阳飙 · 桌宠'
+      ? '凌宇的桌宠'
       : hiddenCount === petList.length
-        ? '阳飙 · 桌宠（已全部隐藏，点这里恢复）'
-        : `阳飙 · 桌宠（${hiddenCount} 只已隐藏）`,
+        ? '凌宇的桌宠（已全部隐藏，点这里恢复）'
+        : `凌宇的桌宠（${hiddenCount} 只已隐藏）`,
   );
 }
 

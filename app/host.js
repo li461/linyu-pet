@@ -25,6 +25,9 @@ const http = require('node:http');
 const path = require('node:path');
 
 const { parseJsonc } = require('./jsonc');
+const { describeError } = require('./llm-chat');
+const { cardSummary } = require('./character-cards');
+const { nextResetAt } = require('./chat-budget');
 
 /** 路由前缀（renderer 的 BASE 常量写死了它，改这里必须同步改 app/helper/constants.js） */
 const ROUTE_PREFIX = '/yangbiao-7340';
@@ -194,6 +197,13 @@ class PetHost {
     /** 互动记忆 / 玩法（由主进程注入，见 attachPlay） */
     this.memory = null;
     this.play = null;
+    /** DeepSeek 对话客户端与 key 存取（由主进程注入，见 attachLlm） */
+    this.llm = null;
+    this.chatStore = null;
+    /** 同一时刻只允许一个 AI 请求在飞，防连点/并发把预算打穿 */
+    this.chatBusy = false;
+    /** 跨天恢复聊天入口的一次性定时器（到点重发 state，不常驻轮询） */
+    this.chatResetTimer = null;
     /** 「别吵」指令的静音截止时刻 */
     this.silentUntil = 0;
   }
@@ -266,6 +276,55 @@ class PetHost {
     this.memory = memory;
     this.play = play;
     this.publishMemory();
+  }
+
+  /**
+   * 注入 DeepSeek 对话。
+   * @param {object|null} llm LlmChat 实例（null = 只用本地引擎）
+   * @param {{getApiKey:()=>string, setApiKey:(k:string)=>void}|null} store key 的存取（落在 state.json）
+   */
+  attachLlm(llm, store) {
+    this.llm = llm;
+    this.chatStore = store;
+    // 启动即把「聊天入口是否可用」写进 /state，右键菜单据此决定显不显示
+    this.publishChatUsage();
+    this.scheduleChatReset();
+  }
+
+  /**
+   * 把聊天额度状态写进 /state 的 sections.chatUsage，供右键菜单决定是否显示「聊一句」。
+   * 只写叶子，不新增轮询；跨天由一次性定时器重发。
+   */
+  publishChatUsage() {
+    if (!this.chatStore) return;
+    try {
+      const cfg = (this.llm && this.llm.cfg) || {};
+      const a = this.chatStore.availability(cfg);
+      // 没填 key 时聊天走本地、不花钱，额度到顶也不该藏入口
+      const configured = !!(this.llm && this.llm.configured && this.llm.configured());
+      this.writeLeaf('sections', '_', 'chatUsage', {
+        available: configured ? a.available === true : true,
+        reason: configured && a.reason ? a.reason : '',
+        resetAt: a.resetAt,
+        messages: a.usage.messages,
+        limit: a.limit,
+        costCny: Math.round(a.usage.costCny * 10000) / 10000,
+        budgetCny: a.budgetCny,
+      });
+    } catch { /* 静默：状态发不出去不影响聊天本身 */ }
+  }
+
+  /** 到本地零点重发一次状态，让「聊一句」自动回到菜单；一次性 setTimeout，不常驻 */
+  scheduleChatReset() {
+    if (this.chatResetTimer) clearTimeout(this.chatResetTimer);
+    const now = Date.now();
+    const wait = Math.max(1000, nextResetAt(now) - now + 1000);
+    this.chatResetTimer = setTimeout(() => {
+      this.chatResetTimer = null;
+      this.publishChatUsage();
+      this.scheduleChatReset();
+    }, wait);
+    if (this.chatResetTimer.unref) this.chatResetTimer.unref();
   }
 
   /** 把记忆摘要发布到 /state 的 sections.petMemory，供右键图鉴页读取 */
@@ -360,6 +419,8 @@ class PetHost {
   async stop() {
     if (this.whisperTimer) clearTimeout(this.whisperTimer);
     this.whisperTimer = null;
+    if (this.chatResetTimer) clearTimeout(this.chatResetTimer);
+    this.chatResetTimer = null;
     // 清掉所有一次性玩法定时器，并把互动记忆强制落盘
     if (this.play) { try { this.play.stop(); } catch { /* 静默 */ } }
     if (this.memory) { try { this.memory.markBye(); this.memory.flush(true); } catch { /* 静默 */ } }
@@ -682,13 +743,99 @@ class PetHost {
       this.playAnim(petId, name);
       return this.send(res, 200, { ok: true });
     }
-    // 本地对话：UI（shared-core 的 chat 弹窗 + 右键「聊一句」）早就写好了，
-    // 这里补上后端。纯关键词引擎，离线、不联网、不新增常驻循环。
+    // 对话：填了 DeepSeek key 就真联网，没填 / 失败则回退本地关键词引擎。
+    // 两条路径都把回复写进 pets.<id>.say，renderer 照旧从 /state 拉，不需要改渲染端。
+    // 这是全项目**唯一**的 AI 调用点：碎碎念、点击、待机、捉迷藏都不会走这里。
     if (route === '/chat' && method === 'POST') {
       const body = await this.readJson(req);
       if (!this.play) return this.send(res, 200, { ok: false, reason: 'not-ready' });
-      const out = this.play.handleChat(url.searchParams.get('pet') || body.pet, String(body.text || ''));
-      return this.send(res, 200, out);
+      const petId = url.searchParams.get('pet') || body.pet || (this.petsList[0] || {}).id;
+      const text = String(body.text || '').trim();
+      const local = () => this.play.handleChat(petId, text);
+      // 降级统一出口：先让本地引擎给一句，再告诉前端「这次为什么没走 AI」
+      const fallback = (code, message) => this.send(res, 200, Object.assign({}, local(), {
+        degraded: true,
+        llmError: code,
+        llmMessage: message || describeError(code),
+      }));
+
+      // 没 key / 空消息：完全本地，不产生任何网络请求
+      if (!text || !this.llm || !this.llm.configured()) {
+        return this.send(res, 200, local());
+      }
+
+      // 并发闸门：上一句还在飞，直接本地回，绝不并行发两个请求
+      if (this.chatBusy) return fallback('busy');
+      const cfg = (this.llm && this.llm.cfg) || {};
+      let guard = null;
+      try { guard = this.chatStore ? this.chatStore.canChat(cfg) : null; } catch { guard = null; }
+      // 每日条数 / 每日预算 / 最短间隔，任一不过就本地回，不碰 API
+      if (guard && guard.ok !== true) return fallback(guard.reason);
+
+      this.chatBusy = true;
+      try {
+        const ctx = this.play.contextFor(petId);
+        const r = await this.llm.reply(petId, text, ctx, { source: 'chat' });
+        if (!r.ok) return fallback(r.error);
+        // 只有成功回复才计数；失败/被拦截不计入每日条数
+        try {
+          this.chatStore.addUsage({
+            messages: 1,
+            promptTokens: r.usage && r.usage.prompt_tokens,
+            completionTokens: r.usage && r.usage.completion_tokens,
+            costCny: r.costCny,
+          });
+        } catch { /* 用量记不上不影响回复 */ }
+        // 刷新「聊天入口是否可用」：刚好用到上限时，下一次右键就没有「聊一句」了
+        this.publishChatUsage();
+        try { this.play.noteChat(petId); } catch { /* 静默 */ }
+        this.say(petId, r.text);
+        return this.send(res, 200, {
+          ok: true, kind: 'llm', text: r.text, costCny: r.costCny, peak: r.peak,
+        });
+      } finally {
+        this.chatBusy = false;
+      }
+    }
+    // 角色卡摘要：给聊天弹窗展示「现在是谁在跟你说话」，不含完整 system prompt
+    if (route === '/character' && method === 'GET') {
+      const petId = url.searchParams.get('pet') || (this.petsList[0] || {}).id;
+      return this.send(res, 200, { ok: true, card: cardSummary(petId) });
+    }
+    // 对话设置：只暴露「有没有配」，绝不把 key 回传给渲染端
+    if (route === '/chat-config') {
+      if (method === 'GET') {
+        let key = '';
+        try { key = this.chatStore ? String(this.chatStore.getApiKey() || '') : ''; } catch { /* 静默 */ }
+        const cfg = (this.llm && this.llm.cfg) || {};
+        let usage = null;
+        try { usage = this.chatStore ? this.chatStore.summary(cfg) : null; } catch { /* 静默 */ }
+        return this.send(res, 200, {
+          ok: true,
+          provider: 'deepseek',
+          model: cfg.model || 'deepseek-flash',
+          configured: key.trim().length > 0,
+          onlyOnChat: cfg.onlyOnChat !== false,
+          usage,
+        });
+      }
+      if (method === 'POST') {
+        const body = await this.readJson(req);
+        const key = String(body.apiKey || '').trim();
+        if (key && !/^sk-[A-Za-z0-9_-]{10,}$/.test(key)) {
+          return this.send(res, 200, { ok: false, reason: 'bad-key', message: describeError('bad-key') });
+        }
+        if (!this.chatStore) return this.send(res, 200, { ok: false, reason: 'not-ready' });
+        try {
+          this.chatStore.setApiKey(key);
+        } catch (e) {
+          return this.send(res, 200, { ok: false, reason: 'config-error', message: String(e.message || e) });
+        }
+        if (this.llm) this.llm.reset(); // 换 key = 换人，别把旧上下文带过去
+        // 填/清 key 会改变「聊天是否需要受额度限制」，同步一次入口状态
+        this.publishChatUsage();
+        return this.send(res, 200, { ok: true, configured: key.length > 0 });
+      }
     }
     // 渲染端上报互动（点击 / 拖拽 / 抛掷 / 捉迷藏找到 / 连击）：一次性请求，无轮询
     if (route === '/event' && method === 'POST') {

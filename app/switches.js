@@ -33,17 +33,12 @@ const DEFS = [
   { key: 'wander', label: '主动走动', hint: '待机时自己走动、东张西望' },
   { key: 'drag', label: '可拖拽', hint: '能拎起来拖动、甩出去' },
   { key: 'posMemory', label: '记住位置', hint: '下次启动回到上次落点（关掉即回配置角落）' },
-  // 场景感知 v2：默认零截屏，只按系统空闲状态做久坐 / 深夜 / 离开回来提醒。
-  // 默认关闭，必须用户主动打开；开启后屏角显示「👁 状态感知」角标。
-  // 想让它截屏识别画面，需在配置里把 smart.scene.contentAware 置 true（见 smart.scene 注释）。
-  { key: 'scene', label: '场景感知', hint: '久坐 / 深夜 / 离开回来提醒，默认零截屏（详见配置 smart.scene）' },
 ];
 
 const KEYS = DEFS.map((d) => d.key);
 
-/** 默认全开：装好就能用，想关哪项关哪项。唯独 scene 默认关——它涉及屏幕读取，隐私优先，必须用户主动开启 */
+/** 默认全开：装好就能用，想关哪项关哪项 */
 const RAW_DEFAULTS = KEYS.reduce((acc, k) => { acc[k] = true; return acc; }, {});
-RAW_DEFAULTS.scene = false;
 const DEFAULTS = Object.freeze(RAW_DEFAULTS);
 
 /**

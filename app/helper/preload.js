@@ -76,10 +76,6 @@ contextBridge.exposeInMainWorld('petBridge', {
   onVisible(cb) {
     ipcRenderer.on('pet:visible', (e, visible) => cb(!!visible));
   },
-  // 场景感知：主进程在有意义的状态跃迁时发一句台词（payload 带 petId 定向），渲染端据此弹气泡+音效
-  onSceneSay(cb) {
-    ipcRenderer.on('pet:scene-say', (e, payload) => cb(payload));
-  },
   // 捉迷藏：主进程挑中这只 → 缩小藏起来；用户点中它 → 渲染端上报 found
   onHideSeek(cb) {
     ipcRenderer.on('pet:hide-seek', (e, payload) => cb(payload || {}));

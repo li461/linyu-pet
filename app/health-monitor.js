@@ -139,9 +139,9 @@ class HealthMonitor {
     dialog
       .showMessageBox({
         type: 'warning',
-        title: '阳飙 · 健康提醒',
+        title: '凌宇的桌宠 · 健康提醒',
         message: title,
-        detail: detail + '\n\n（阳飙不会自动下载或安装任何软件；如需防护工具，请自行前往官网获取。）',
+        detail: detail + '\n\n（它不会自动下载或安装任何软件；如需防护工具，请自行前往官网获取。）',
         buttons,
         defaultId: buttons.length - 1,
         cancelId: buttons.length - 1,

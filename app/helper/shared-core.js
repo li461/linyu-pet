@@ -791,7 +791,13 @@ async function sendChat(baseUrl, text) {
 		reason: o.reason === "provider-missing" || o.reason === "generate-error" || o.reason === "config-error" ? o.reason : "bad-request",
 		message: typeof o.message === "string" ? o.message : void 0
 	};
-	return { ok: true };
+	return {
+		ok: true,
+		// degraded = 填了 key 但 AI 没连上，host 已回退本地引擎给了一句话
+		degraded: o.degraded === true,
+		llmError: typeof o.llmError === "string" ? o.llmError : void 0,
+		llmMessage: typeof o.llmMessage === "string" ? o.llmMessage : void 0
+	};
 }
 const CHAT_CSS = [
 	".yangbiao-chat{position:fixed;z-index:2147483001;width:160px;max-width:80vw;",
@@ -805,7 +811,27 @@ const CHAT_CSS = [
 	"resize:none;overflow:hidden;white-space:pre-wrap;overflow-wrap:anywhere}",
 	".yangbiao-chat-input::placeholder{color:rgba(43,43,43,.45)}",
 	".yangbiao-chat-input:disabled{opacity:.55}",
-	".yangbiao-chat-err{color:#d94f3d;font-size:12px;padding:0 12px 8px;white-space:pre-wrap;overflow-wrap:anywhere}"
+	".yangbiao-chat-err{color:#d94f3d;font-size:12px;padding:0 12px 8px;white-space:pre-wrap;overflow-wrap:anywhere}",
+	".yangbiao-chat-foot{display:flex;align-items:center;gap:6px;padding:3px 8px 6px 11px;border-top:1px solid rgba(43,43,43,.08)}",
+	".yangbiao-chat-mode{flex:1;font-size:11px;line-height:1.3;color:rgba(43,43,43,.5);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
+	".yangbiao-chat-gear{border:none;background:transparent;font-size:13px;line-height:1;color:rgba(43,43,43,.55);cursor:pointer;padding:2px 3px;border-radius:4px}",
+	".yangbiao-chat-gear:hover{background:rgba(0,0,0,.06)}",
+	".yangbiao-chat-setup{display:none;padding:2px 11px 9px;border-top:1px solid rgba(43,43,43,.08)}",
+	".yangbiao-chat-card{margin:7px 0 6px;padding:7px 8px;border-radius:7px;background:rgba(62,142,126,.08);",
+	"font-size:11px;line-height:1.5;color:rgba(43,43,43,.72);white-space:normal}",
+	".yangbiao-chat-card b{display:block;font-size:12px;font-weight:600;color:#2f6f62;margin-bottom:1px}",
+	".yangbiao-chat-card em{font-style:normal;color:rgba(43,43,43,.5)}",
+	".yangbiao-chat-bill{font-size:10px;line-height:1.5;color:rgba(43,43,43,.45);margin:0 0 7px;white-space:normal}",
+	".yangbiao-chat-tip{font-size:11px;line-height:1.55;color:rgba(43,43,43,.62);margin:6px 0 7px;white-space:normal}",
+	".yangbiao-chat-tip b{color:#3E8E7E;font-weight:500}",
+	".yangbiao-chat-key{display:block;width:100%;border:1px solid rgba(0,0,0,.14);border-radius:6px;",
+	"padding:5px 7px;font-size:12px;line-height:1.4;outline:none;background:#fff;color:#2b2b2b;font-family:inherit;user-select:text}",
+	".yangbiao-chat-key:focus{border-color:#3E8E7E}",
+	".yangbiao-chat-row{display:flex;gap:6px;margin-top:6px}",
+	".yangbiao-chat-btn{flex:1;border:none;border-radius:6px;padding:5px 0;font-size:12px;line-height:1.4;",
+	"background:#3E8E7E;color:#fff;cursor:pointer;font-family:inherit}",
+	".yangbiao-chat-btn.ghost{background:rgba(0,0,0,.06);color:rgba(43,43,43,.72)}",
+	".yangbiao-chat-btn:disabled{opacity:.5;cursor:default}"
 ].join("");
 /** 输入框宽度自适应参数：初始小宽 → 随文本增宽 → 封顶后折行增高 */
 const CHAT_MIN_W = 160;
@@ -839,6 +865,7 @@ function mountChatDialog(opts) {
 	input.placeholder = "说点什么…";
 	input.maxLength = 2e3;
 	input.rows = 1;
+	let setupOpen = false;
 	let measureCtx = null;
 	const measureText = (text) => {
 		const ctx = measureCtx ?? (measureCtx = document.createElement("canvas").getContext("2d"));
@@ -847,7 +874,7 @@ function mountChatDialog(opts) {
 	};
 	const resizeInput = () => {
 		const textW = measureText(input.value || " ");
-		const w = Math.max(CHAT_MIN_W, Math.min(Math.ceil(textW + CHAT_H_PAD), CHAT_MAX_W));
+		const w = setupOpen ? 252 : Math.max(CHAT_MIN_W, Math.min(Math.ceil(textW + CHAT_H_PAD), CHAT_MAX_W));
 		root.style.width = w + "px";
 		input.style.height = "auto";
 		input.style.height = Math.max(input.scrollHeight, 22) + "px";
@@ -857,8 +884,62 @@ function mountChatDialog(opts) {
 	const err = document.createElement("div");
 	err.className = "yangbiao-chat-err";
 	err.style.display = "none";
+
+	// ---- AI 设置区（默认折叠）：填 DeepSeek key 后 /chat 会真的联网 ----
+	const chatBase = baseUrl.replace(/\/chat$/, "");
+	const setup = document.createElement("div");
+	setup.className = "yangbiao-chat-setup";
+	// 角色卡：让用户知道接下来说话的是谁（内容和后端 system prompt 同源）
+	const card = document.createElement("div");
+	card.className = "yangbiao-chat-card";
+	card.style.display = "none";
+	const tip = document.createElement("div");
+	tip.className = "yangbiao-chat-tip";
+	tip.innerHTML = "填入 <b>DeepSeek</b> 的 API Key，它就能真的回你话。<br>" +
+		"申请：platform.deepseek.com → API keys → 创建，复制 <b>sk-</b> 开头那串。";
+	// 计费说明：API 与网页版免费额度是两回事，先把话说清楚
+	const bill = document.createElement("div");
+	bill.className = "yangbiao-chat-bill";
+	bill.textContent = "仅在你主动聊天时调用：碎碎念、点击、待机都不花一分钱。每条约 ¥0.002，空闲半价；每日最多 200 条 / ¥1，超出自动回本地。";
+	const keyInput = document.createElement("input");
+	keyInput.className = "yangbiao-chat-key";
+	keyInput.type = "password";
+	keyInput.placeholder = "sk-...";
+	keyInput.autocomplete = "off";
+	keyInput.spellcheck = false;
+	const row = document.createElement("div");
+	row.className = "yangbiao-chat-row";
+	const saveBtn = document.createElement("button");
+	saveBtn.className = "yangbiao-chat-btn";
+	saveBtn.textContent = "保存";
+	const clearBtn = document.createElement("button");
+	clearBtn.className = "yangbiao-chat-btn ghost";
+	clearBtn.textContent = "清除";
+	clearBtn.style.display = "none";
+	row.appendChild(saveBtn);
+	row.appendChild(clearBtn);
+	setup.appendChild(card);
+	setup.appendChild(tip);
+	setup.appendChild(bill);
+	setup.appendChild(keyInput);
+	setup.appendChild(row);
+
+	const foot = document.createElement("div");
+	foot.className = "yangbiao-chat-foot";
+	const mode = document.createElement("span");
+	mode.className = "yangbiao-chat-mode";
+	mode.textContent = "本地模式";
+	const gear = document.createElement("button");
+	gear.className = "yangbiao-chat-gear";
+	gear.textContent = "⚙";
+	gear.title = "AI 设置";
+	foot.appendChild(mode);
+	foot.appendChild(gear);
+
 	root.appendChild(input);
 	root.appendChild(err);
+	root.appendChild(setup);
+	root.appendChild(foot);
 	document.body.appendChild(root);
 	resizeInput();
 	const rr = root.getBoundingClientRect();
@@ -885,6 +966,109 @@ function mountChatDialog(opts) {
 	};
 	document.addEventListener("mousedown", onDocPointerDown, true);
 	document.addEventListener("keydown", onDocKeyDown, true);
+
+	// ---- AI 设置：加载状态 / 保存 / 清除 ----
+	let configured = false;
+	const applyConfigState = (s) => {
+		configured = !!(s && s.configured === true);
+		const u = s && s.usage;
+		let tail = "";
+		if (u && Number(u.limit) > 0) tail = " · 今日 " + (Number(u.messages) || 0) + "/" + u.limit;
+		mode.textContent = configured ? ("DeepSeek 已连接" + tail) : "本地模式";
+		clearBtn.style.display = configured ? "" : "none";
+		// 今日用量/预算：让「聊多了会不会烧穿」一眼可见
+		if (u && Number(u.limit) > 0) {
+			const spent = Number(u.costCny) || 0;
+			bill.textContent = "仅主动聊天时调用 · 今日 " + (Number(u.messages) || 0) + "/" + u.limit +
+				" 条，约 ¥" + spent.toFixed(3) + " / 上限 ¥" + Number(u.budgetCny || 1).toFixed(2) +
+				"。超出自动回本地，不继续扣费。";
+		}
+	};
+	fetch(chatBase + "/chat-config").then((r) => r.json()).then((s) => {
+		if (!closed && s && s.ok === true) applyConfigState(s);
+	}).catch(() => {
+		/* 老版本没有这个路由：保持"本地模式"，不影响聊天 */
+	});
+	// 角色卡：后端与 system prompt 同源；老版本没有 /character 就只留一个名字
+	fetch(chatBase + "/character?pet=" + encodeURIComponent(petId)).then((r) => r.json()).then((s) => {
+		const d = s && s.ok === true ? s.card : null;
+		if (closed || !d) return;
+		card.innerHTML = "";
+		const name = document.createElement("b");
+		name.textContent = d.name + " · " + d.species;
+		const desc = document.createElement("em");
+		desc.textContent = d.tagline + "（" + (d.traits || []).slice(0, 2).join("、") + "）";
+		card.appendChild(name);
+		card.appendChild(desc);
+		card.style.display = "";
+	}).catch(() => {
+		if (!closed) card.style.display = "none";
+	});
+	gear.addEventListener("click", (e) => {
+		e.stopPropagation();
+		setupOpen = !setupOpen;
+		setup.style.display = setupOpen ? "block" : "none";
+		resizeInput();
+		if (setupOpen) {
+			keyInput.value = "";
+			keyInput.focus();
+		}
+	});
+	const postKey = (k) => fetch(chatBase + "/chat-config", {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify({ apiKey: k })
+	}).then((r) => r.json());
+	const saveKey = () => {
+		const k = keyInput.value.trim();
+		if (!k) {
+			err.textContent = "先粘贴 API Key";
+			err.style.display = "block";
+			return;
+		}
+		saveBtn.disabled = true;
+		postKey(k).then((s) => {
+			saveBtn.disabled = false;
+			if (!s || s.ok !== true) {
+				err.textContent = (s && (s.message || s.reason)) || "保存失败";
+				err.style.display = "block";
+				return;
+			}
+			applyConfigState(s);
+			err.style.display = "none";
+			setupOpen = false;
+			setup.style.display = "none";
+			keyInput.value = "";
+			resizeInput();
+		}).catch((e2) => {
+			saveBtn.disabled = false;
+			err.textContent = "保存失败：" + String(e2 && e2.message ? e2.message : e2);
+			err.style.display = "block";
+		});
+	};
+	saveBtn.addEventListener("click", saveKey);
+	keyInput.addEventListener("keydown", (e) => {
+		if (e.key === "Enter") {
+			e.preventDefault();
+			e.stopPropagation();
+			saveKey();
+		}
+	});
+	clearBtn.addEventListener("click", () => {
+		clearBtn.disabled = true;
+		postKey("").then((s) => {
+			clearBtn.disabled = false;
+			if (s && s.ok === true) {
+				applyConfigState(s);
+				setupOpen = false;
+				setup.style.display = "none";
+				resizeInput();
+			}
+		}).catch(() => {
+			clearBtn.disabled = false;
+		});
+	});
+
 	const doSend = () => {
 		if (closed || sending) return;
 		const text = input.value.trim();
@@ -893,6 +1077,16 @@ function mountChatDialog(opts) {
 		input.disabled = true;
 		sendChat(withPet, text).then((state) => {
 			if (state.ok) {
+				if (state.degraded) {
+					// 填了 key 但 AI 没连上：host 已回退本地，这里把原因说清楚再关
+					err.textContent = "AI 没连上：" + (state.llmMessage || state.llmError || "未知原因") + "（这次用本地回复）";
+					err.style.display = "block";
+					if (onSent) onSent();
+					window.setTimeout(() => {
+						if (!closed) close();
+					}, 2800);
+					return;
+				}
 				close();
 				if (onSent) onSent();
 			} else {

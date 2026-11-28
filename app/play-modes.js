@@ -158,6 +158,30 @@ class PlayModes {
     return { ok: true, points: res.points, level: res.level };
   }
 
+  /** 给 DeepSeek 的角色上下文：名字、称呼、关系阶段、心情、久别时长 */
+  contextFor(petId) {
+    const pet = (this.host.petsList || []).find((p) => p.id === petId) || {};
+    return {
+      name: pet.name || petId,
+      address: this.memory.address(petId),
+      level: this.memory.level(petId).name,
+      // 数值心情（-2..2）给角色卡用；moodWord 仍保留给本地台词
+      mood: this.memory.mood(petId),
+      moodWord: this.memory.moodWord(petId),
+      gapMinutes: this.memory.sessionGap(),
+      // 时段：深夜语气要收着点
+      hour: new Date(this.now()).getHours(),
+      // 累计聊过多少次，让模型知道「不是第一次见面」
+      chats: Number((this.memory.data.total || {}).chat) || 0,
+    };
+  }
+
+  /** LLM 成功回过后记一次聊天互动（涨积分/心情），台词已经由 host 写了，这里不再 say */
+  noteChat(petId) {
+    this.memory.record(petId, 'chat', {});
+    this.host.publishMemory();
+  }
+
   /** /chat 路由的执行体 */
   handleChat(petId, text) {
     const id = petId || (this.host.petsList[0] || {}).id;

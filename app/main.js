@@ -20,6 +20,8 @@ const { app, BrowserWindow, dialog, screen } = require('electron');
 const { PetHost } = require('./host');
 const { PetMemory } = require('./pet-memory');
 const { PlayModes } = require('./play-modes');
+const { LlmChat } = require('./llm-chat');
+const { normalizeUsage, canChat, addUsage, summary, availability } = require('./chat-budget');
 const { parseJsonc } = require('./jsonc');
 const {
   ensureConfig, readState, writeState, readPositions, readVisibility, setVisible, readPetSettings, writePetSetting, applyStateOverlay,
@@ -40,7 +42,9 @@ const IS_DPI_PROBE =
 
 // 必须在任何 getPath('userData') 之前定名：否则 Chromium profile 会落到 %APPDATA%\Electron
 // （所有以脚本方式启动的 Electron 共用的公共目录）。名字用中文、路径用 ASCII，两边都要。
-app.setName('阳飙');
+app.setName('凌宇的桌宠');
+// 注意：显示名改了，用户数据目录**必须**继续用 ASCII 的 yangbiao。
+// 若跟着改名，老用户的配置/状态/显隐会全部读不到，等于重装。
 app.setPath('userData', path.join(app.getPath('appData'), 'yangbiao'));
 
 // 测试/并行调试用：YANGBIAO_USER_DATA 指向另一个目录时，整套用户数据（配置、state、日志、
@@ -130,7 +134,7 @@ function main() {
     try {
       configPath = ensureConfig(app, APP_ROOT);
     } catch (error) {
-      dialog.showErrorBox('阳飙启动失败', `配置文件初始化失败：\n${error.message}`);
+      dialog.showErrorBox('凌宇的桌宠 启动失败', `配置文件初始化失败：\n${error.message}`);
       app.exit(1);
       return;
     }
@@ -151,14 +155,14 @@ function main() {
     try {
       await host.start(3080);
     } catch (error) {
-      dialog.showErrorBox('阳飙启动失败', `本地服务起不来：\n${error.message}`);
+      dialog.showErrorBox('凌宇的桌宠 启动失败', `本地服务起不来：\n${error.message}`);
       app.exit(1);
       return;
     }
 
     const pets = host.petsList;
     if (pets.length === 0) {
-      dialog.showErrorBox('阳飙启动失败', `配置里没有宠物：\n${configPath}`);
+      dialog.showErrorBox('凌宇的桌宠 启动失败', `配置里没有宠物：\n${configPath}`);
       app.exit(1);
       return;
     }
@@ -209,18 +213,61 @@ function main() {
     host.attachPlay(petMemory, playModes);
     playModes.greetIfLongAbsent();
 
+    // ---------- DeepSeek 对话（可选） ----------
+    // 没填 key → 继续用本地关键词引擎，完全离线；
+    // 填了 → /chat 先走 DeepSeek，失败自动回退本地。
+    // key 存 state.json 的 chat.apiKey，不写进 yangbiao.config.jsonc——那个文件是给人看/分享的。
+    let chatCfg = {};
+    try { chatCfg = parseJsonc(fs.readFileSync(configPath, 'utf8')).chat || {}; } catch { /* 用内置默认 */ }
+    const chatStore = {
+      getApiKey: () => {
+        try {
+          const st = readState(app);
+          return (st.chat && st.chat.apiKey) || '';
+        } catch {
+          return '';
+        }
+      },
+      setApiKey: (k) => {
+        const st = readState(app);
+        writeState(app, { chat: Object.assign({}, st.chat, { apiKey: String(k || '') }) });
+      },
+      /** 今日用量（跨天自动清零） */
+      getUsage: () => {
+        try {
+          const st = readState(app);
+          return normalizeUsage(st.chat && st.chat.usage, Date.now());
+        } catch {
+          return normalizeUsage(null, Date.now());
+        }
+      },
+      /** 发请求前的硬闸门：条数 / 预算 / 最短间隔 */
+      canChat: (cfg) => canChat(chatStore.getUsage(), cfg, Date.now()),
+      /** 成功回复后累加；失败或本地回复不调用 */
+      addUsage: (delta) => {
+        const st = readState(app);
+        const chat = Object.assign({}, st.chat);
+        chat.usage = addUsage(chat.usage, delta, Date.now());
+        writeState(app, { chat });
+        return chat.usage;
+      },
+      /** 给 /chat-config 的只读摘要 */
+      summary: (cfg) => summary(chatStore.getUsage(), cfg, Date.now()),
+      /** 聊天入口是否还该出现（条数/预算到顶就藏） */
+      availability: (cfg) => availability(chatStore.getUsage(), cfg, Date.now()),
+    };
+    const llmChat = new LlmChat({ cfg: chatCfg, getApiKey: () => chatStore.getApiKey() });
+    host.attachLlm(llmChat, chatStore);
+
     // ---------- 智能化模块（透明 / 可选 / 应用层；红线：不挂内核钩子、不静默安装第三方软件、不动系统盘） ----------
-    // 1) 场景感知 v2（默认关闭，开启时屏角显示「👁 状态感知」角标）：默认零截屏，
-    //    只读系统空闲状态，在离开回来 / 久坐 / 深夜 / 解锁唤醒时说具体的话。
-    //    想让它看懂屏幕需把 contentAware 置 true（低频截小图 + 本地分类）；填 vision.endpoint 才联网。
-    // 2) 后台异常响应（透明版）：持续监控桌宠自身健康（渲染端心跳 / 渲染进程崩溃 / 主进程内存），
+    // 场景感知（自动观察屏幕 / 久坐深夜提醒）已按用户要求整体移除，不再有任何屏幕读取路径。
+    // 1) 后台异常响应（透明版）：持续监控桌宠自身健康（渲染端心跳 / 渲染进程崩溃 / 主进程内存），
     //    异常时弹窗提醒并给「去官网自己看」的入口 —— **绝不自动下载/静默安装任何软件**。
-    // 3) 资源优化（应用层）：周期清自己的会话缓存、尽力 GC、清理自身过期临时文件/旧日志 —— 不碰系统级资源。
-    // 4) 内存优化（应用层）：只监控阳飙自己进程的工作集，超阈值才尽力 GC + 清会话缓存 —— 不碰别的进程。
-    // 5) 硬盘清理（应用层、自限）：只清理阳飙自己的用户数据目录（带严格路径白名单）—— 是「系统映像修复」的
+    // 2) 资源优化（应用层）：周期清自己的会话缓存、尽力 GC、清理自身过期临时文件/旧日志 —— 不碰系统级资源。
+    // 3) 内存优化（应用层）：只监控阳飙自己进程的工作集，超阈值才尽力 GC + 清会话缓存 —— 不碰别的进程。
+    // 4) 硬盘清理（应用层、自限）：只清理阳飙自己的用户数据目录（带严格路径白名单）—— 是「系统映像修复」的
     //    安全替代，**不做任何系统/磁盘修复**（不 chkdsk、不动引导扇区、不动系统文件、不碰别的盘）。
     // 全部后台模块循环体均 try/catch 静默跳过，异常不会弹窗、不会把桌宠搞崩（详见各模块文件头部注释）。
-    const { SceneWatcher } = require('./scene-watcher');
     const { HealthMonitor } = require('./health-monitor');
     const { startResourceOptimizer } = require('./resource-optimizer');
     const { MemoryOptimizer } = require('./memory-optimizer');
@@ -228,24 +275,11 @@ function main() {
 
     /** 退订所有后台模块（退出前调用，避免弹窗/轮询打到已销毁的窗口） */
     function stopSmartModules() {
-      try { sceneWatcher.stop(); } catch {}
       try { healthMonitor.stop(); } catch {}
       try { if (typeof stopOptimizer === 'function') stopOptimizer(); } catch {}
       try { if (typeof memoryOptimizer !== 'undefined' && memoryOptimizer) memoryOptimizer.stop(); } catch {}
       try { if (typeof diskCleanup !== 'undefined' && diskCleanup) diskCleanup.stop(); } catch {}
     }
-
-    const sceneWatcher = new SceneWatcher({
-      app,
-      helperApi,
-      configPath,
-      readSwitches: (a, petId) => switches.readSwitches(a, petId),
-      // 场景感知说的话也记进宿主的去重窗口，避免和碎碎念撞车
-      onSay: (text, petIds) => {
-        try { for (const id of petIds || []) host.noteSaid(id, text); } catch { /* 静默 */ }
-      },
-    });
-    sceneWatcher.start();
 
     const healthMonitor = new HealthMonitor({
       app,
