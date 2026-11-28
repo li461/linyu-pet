@@ -1,0 +1,62 @@
+name: build-windows-package
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "目标 Release tag"
+        required: true
+        default: "v0.3.7"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 打包 Electron 应用
+        run: npx electron-packager . yangbiao --platform=win32 --arch=x64 --out=dist-pkg --overwrite --icon=assets/icon.ico --asar --prune=true --ignore="node_modules|dist|dist-pkg|_gen|\.tmp$|\.tmp[\\/]|tools[\\/]ffmpeg|\.github"
+
+      - name: 写入使用说明
+        shell: pwsh
+        run: |
+          $lines = @(
+            '凌宇的桌宠 v0.3.7（Windows x64 免安装版）',
+            '========================================',
+            '',
+            '1. 解压整个文件夹到任意位置，双击 yangbiao.exe 运行。',
+            '2. 程序未签名，SmartScreen 提示时点“更多信息 → 仍要运行”。',
+            '3. 右键宠物可聊天 / 看互动图鉴 / 切换功能；托盘可显示隐藏或退出。',
+            '4. 配置与存档在 %APPDATA%\yangbiao，删除程序文件夹即卸载。',
+            '',
+            'AI 聊天为可选功能，需自备 DeepSeek API Key；不填则完全离线，不产生费用。'
+          )
+          $lines -join "`r`n" | Set-Content -Path 'dist-pkg/yangbiao-win32-x64/README-FIRST.txt' -Encoding UTF8
+
+      - name: 压缩
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.release_tag }}"
+          $zip = "LingyuDesktopPet-$tag-win-x64.zip"
+          Compress-Archive -Path 'dist-pkg/yangbiao-win32-x64' -DestinationPath $zip -CompressionLevel Optimal
+          "生成 $zip，大小 $([math]::Round((Get-Item $zip).Length/1MB,1)) MB"
+
+      - name: 上传到 Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ inputs.release_tag }}"
+          gh release upload $tag "LingyuDesktopPet-$tag-win-x64.zip" --clobber

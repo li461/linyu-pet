@@ -155,8 +155,13 @@ console.log('  -> ' + backup);
 console.log('=== 2/5 暂存运行时文件（只含 app/ config/ assets/ package.json）===');
 fs.rmSync(STAGE, { recursive: true, force: true });
 fs.mkdirSync(STAGE, { recursive: true });
+// 用户的 PR 工程/Auto-Save 不是运行时素材，别打进 app.asar（既增大体积也涉及隐私）
+const SKIP_ASSET = /\.prproj$|Adobe Premiere Pro Auto-Save/i;
 for (const item of ['app', 'config', 'assets']) {
-  fs.cpSync(path.join(ROOT, item), path.join(STAGE, item), { recursive: true });
+  fs.cpSync(path.join(ROOT, item), path.join(STAGE, item), {
+    recursive: true,
+    filter: (src) => !SKIP_ASSET.test(src),
+  });
 }
 fs.copyFileSync(path.join(ROOT, 'package.json'), path.join(STAGE, 'package.json'));
 if (fs.existsSync(path.join(ROOT, '.gitignore'))) {
