@@ -11,6 +11,7 @@ on:
   push:
     paths:
       - ".github/workflows/build-windows-package.yml"
+      - "scripts/build-portable.js"
 
 permissions:
   contents: write
@@ -33,7 +34,7 @@ jobs:
         run: npm ci
 
       - name: 打包 Electron 应用
-        run: npx electron-packager . yangbiao --platform=win32 --arch=x64 --out=dist-pkg --overwrite --icon=assets/icon.ico --asar --prune=true --ignore="node_modules|dist|dist-pkg|_gen|\.tmp$|\.tmp[\\/]|tools[\\/]ffmpeg|\.github"
+        run: node scripts/build-portable.js
 
       - name: 写入使用说明
         shell: pwsh
