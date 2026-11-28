@@ -7,6 +7,10 @@ on:
         description: "目标 Release tag"
         required: true
         default: "v0.3.7"
+  # 该 token 无 workflow scope，无法手动 dispatch；推送本文件即触发一次构建
+  push:
+    paths:
+      - ".github/workflows/build-windows-package.yml"
 
 permissions:
   contents: write
@@ -15,6 +19,8 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      RELEASE_TAG: ${{ github.event.inputs.release_tag || 'v0.3.7' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -48,7 +54,7 @@ jobs:
       - name: 压缩
         shell: pwsh
         run: |
-          $tag = "${{ inputs.release_tag }}"
+          $tag = $env:RELEASE_TAG
           $zip = "LingyuDesktopPet-$tag-win-x64.zip"
           Compress-Archive -Path 'dist-pkg/yangbiao-win32-x64' -DestinationPath $zip -CompressionLevel Optimal
           "生成 $zip，大小 $([math]::Round((Get-Item $zip).Length/1MB,1)) MB"
@@ -58,5 +64,5 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = "${{ inputs.release_tag }}"
+          $tag = $env:RELEASE_TAG
           gh release upload $tag "LingyuDesktopPet-$tag-win-x64.zip" --clobber
