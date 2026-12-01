@@ -38,7 +38,13 @@ jobs:
 
       - name: 安装 NSIS
         shell: pwsh
-        run: choco install nsis -y --no-progress
+        run: |
+          choco install nsis -y --no-progress
+          $nsis = 'C:\Program Files (x86)\NSIS'
+          if (-not (Test-Path "$nsis\makensis.exe")) { throw "找不到 $nsis\makensis.exe" }
+          # choco 改的是注册表 PATH，不会自动进后续步骤，这里显式加进去
+          $nsis | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "NSIS 就绪: $nsis\makensis.exe"
 
       - name: 打包 Electron 应用
         run: node scripts/build-portable.js

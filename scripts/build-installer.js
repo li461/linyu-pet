@@ -33,6 +33,16 @@ function findMakensis() {
     if (first && fs.existsSync(first.trim())) return first.trim();
   }
 
+  // PATH 里没有时直接找标准安装位置（CI 上 choco 装完不会刷新后续步骤的 PATH）
+  const wellKnown = [
+    path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'NSIS', 'makensis.exe'),
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'NSIS', 'makensis.exe'),
+    'C:\\ProgramData\\chocolatey\\bin\\makensis.exe',
+  ];
+  for (const p of wellKnown) {
+    if (fs.existsSync(p)) return p;
+  }
+
   // 项目内的便携版（本地开发用）
   const portable = path.join(ROOT, '.tmp', 'nsis');
   if (fs.existsSync(portable)) {
