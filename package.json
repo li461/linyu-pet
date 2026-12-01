@@ -1,7 +1,7 @@
 {
   "name": "yangbiao",
   "productName": "凌宇的桌宠",
-  "version": "0.3.7",
+  "version": "0.3.8",
   "description": "凌宇的桌宠 —— 阳飙 / 凌宇 / 云逸三只兽人桌宠。透明置顶、可拖拽甩动、自己走动、会碎碎念，可接入 DeepSeek 真人对答。独立运行，不依赖任何宿主。",
   "main": "app/main.js",
   "license": "MIT",

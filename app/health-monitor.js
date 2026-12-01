@@ -22,6 +22,10 @@ const DEFAULT_HEALTH = {
   silent: false,
   // 超过这个时间没有心跳 → 判定卡死（渲染端每 3s 发一次心跳）
   hangTimeoutMs: 15000,
+  // 系统唤醒后的宽限期：这段时间内一律不判死。
+  // 睡眠期间整个进程被冻住，渲染端不可能发心跳，醒来后墙钟又一下跳几十分钟——
+  // 不设宽限就会在每次休眠恢复后误报「疑似卡死」（实测就是这样）。
+  resumeGraceMs: 30000,
   // 主进程工作集内存超过此值（MB）→ 提醒可能存在泄漏
   memWarnMb: 600,
   // 内存检查/总轮询间隔
@@ -50,6 +54,16 @@ class HealthMonitor {
     this.cooldownUntil = Object.create(null);
     this.timer = null;
     this.cfg = Object.assign({}, DEFAULT_HEALTH);
+    /** 上一轮检查的时间，用来识别「机器睡过/被冻过」造成的墙钟跳变 */
+    this.lastCheckAt = 0;
+    /** 上一轮各宠物的可见状态，用于识别 隐藏→显示 的切换 */
+    this.prevVisible = Object.create(null);
+    /** 宽限期截止时间（唤醒后短暂豁免判死） */
+    this.graceUntil = 0;
+    /** 当前是否处于系统挂起状态 */
+    this.suspended = false;
+    /** powerMonitor 监听器句柄，stop() 时解绑 */
+    this.powerHandlers = null;
   }
 
   loadConfig() {
@@ -67,6 +81,7 @@ class HealthMonitor {
   start() {
     const cfg = this.loadConfig();
     if (cfg.enabled === false) return;
+    this.attachPowerEvents(cfg);
     const iv = Math.max(5000, Number(cfg.memCheckMs) || 60000);
     this.timer = setInterval(() => {
       this.check().catch(() => {});
@@ -77,6 +92,61 @@ class HealthMonitor {
   stop() {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    if (this.powerHandlers) {
+      try {
+        const { powerMonitor } = require('electron');
+        powerMonitor.removeListener('suspend', this.powerHandlers.onSuspend);
+        powerMonitor.removeListener('resume', this.powerHandlers.onResume);
+        powerMonitor.removeListener('unlock-screen', this.powerHandlers.onResume);
+      } catch {
+        /* 解绑失败无所谓：进程都要退了 */
+      }
+      this.powerHandlers = null;
+    }
+  }
+
+  /**
+   * 订阅系统电源事件（Electron 33 在 Windows 上用 WM_POWERBROADCAST 实现，可用）。
+   *
+   * 为什么要这个：休眠时整个进程被冻住，渲染端心跳必然中断；恢复后 Date.now() 一下
+   * 跳掉睡眠时长，`now - lastBeat` 立刻远超 15s 阈值 → 误报「宠物疑似卡死」。
+   * 醒来先刷基准、再给 resumeGraceMs 宽限，宽限内一律不判死。
+   */
+  attachPowerEvents(cfg) {
+    if (this.powerHandlers) return;
+    let powerMonitor;
+    try {
+      ({ powerMonitor } = require('electron'));
+    } catch {
+      return; // 非 Electron 环境（单测/纯 node）直接跳过
+    }
+    if (!powerMonitor || typeof powerMonitor.on !== 'function') return;
+
+    const graceMs = Math.max(5000, Number(cfg && cfg.resumeGraceMs) || DEFAULT_HEALTH.resumeGraceMs);
+    const onSuspend = () => {
+      this.suspended = true;
+    };
+    const onResume = () => {
+      this.suspended = false;
+      this.graceUntil = Date.now() + graceMs;
+      this.resetBaselines();
+      this.lastCheckAt = Date.now();
+    };
+    try {
+      powerMonitor.on('suspend', onSuspend);
+      powerMonitor.on('resume', onResume);
+      // 锁屏解锁同理会有一段「计时器被降频」的窗口，给同样的宽限（不当作挂起）
+      powerMonitor.on('unlock-screen', onResume);
+      this.powerHandlers = { onSuspend, onResume };
+    } catch {
+      /* 事件注册失败不影响主流程：还有 check() 里的墙钟兜底 */
+    }
+  }
+
+  /** 把所有「已经在打心跳」的宠物基准刷到此刻；从没打过心跳的不建条目（保留启动期不判死） */
+  resetBaselines() {
+    const now = Date.now();
+    for (const id of Object.keys(this.lastBeat)) this.lastBeat[id] = now;
   }
 
   /** 渲染端心跳入口 */
@@ -95,13 +165,48 @@ class HealthMonitor {
     const cfg = this.loadConfig();
     if (cfg.enabled === false) return;
     const now = Date.now();
+    const graceMs = Math.max(5000, Number(cfg.resumeGraceMs) || DEFAULT_HEALTH.resumeGraceMs);
+
+    // ① 正在挂起 / 刚被唤醒：心跳断是必然的，刷基准后直接放弃这一轮
+    if (this.suspended || now < this.graceUntil) {
+      this.resetBaselines();
+      this.lastCheckAt = now;
+      return;
+    }
+
+    // ② 墙钟跳变兜底：电源事件没送到（快速启动、混合睡眠）时，两轮检查的间隔会被拉长。
+    //    正常轮询是 memCheckMs 一次；间隔超过「1.5 轮 + 一个卡死阈值」说明主进程自己
+    //    都没在跑（机器睡过/被系统冻过），这跟渲染端卡死是两件事，不能拿来判死。
+    //    留 0.5 轮余量，是为了兜住「只睡了两分钟」这种短睡眠。
+    const iv = Math.max(5000, Number(cfg.memCheckMs) || 60000);
+    const jumpLimit = iv * 1.5 + Number(cfg.hangTimeoutMs || DEFAULT_HEALTH.hangTimeoutMs);
+    if (this.lastCheckAt && now - this.lastCheckAt > jumpLimit) {
+      this.resetBaselines();
+      this.lastCheckAt = now;
+      return;
+    }
+    this.lastCheckAt = now;
+
     const vis = typeof this.helperApi.visibilityMap === 'function' ? this.helperApi.visibilityMap() : {};
     const ids = typeof this.helperApi.petIds === 'function' ? this.helperApi.petIds() : [];
     const anyVisible = ids.some((id) => vis[id] !== false);
-    if (!anyVisible) return; // 用户主动全隐藏：不误报
+    if (!anyVisible) {
+      // 用户主动全隐藏：不误报。但要把可见状态记下来，
+      // 否则重新显示时识别不出「隐藏→显示」，会拿过期时间戳误判。
+      for (const id of ids) this.prevVisible[id] = false;
+      return;
+    }
 
     for (const id of ids) {
-      if (vis[id] === false) continue;
+      // ③ 隐藏→显示 的瞬间：隐藏期间 Chromium 会把定时器降频（后台节流，最慢 1 分钟一拍），
+      //    旧时间戳已经过期，但宠物是好的。显示这一刻重新计时。
+      if (vis[id] === false) {
+        this.prevVisible[id] = false;
+        continue;
+      }
+      if (this.prevVisible[id] === false && this.lastBeat[id]) this.lastBeat[id] = now;
+      this.prevVisible[id] = true;
+
       const last = this.lastBeat[id] || 0;
       // 首条心跳还没来（启动 3s 内）不判死
       if (last && now - last > Number(cfg.hangTimeoutMs)) {

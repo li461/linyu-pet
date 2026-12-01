@@ -13,6 +13,10 @@ tools/ffmpeg
 # AI 生成素材的中间产物（原始 mp4 / 预览帧 / 备份）
 _gen/
 
+# 用户的 Premiere 工程与自动保存（不属于代码，也不该进仓库/安装包）
+*.prproj
+Adobe Premiere Pro Auto-Save/
+
 # 编辑器 / 系统
 .vscode/
 .idea/

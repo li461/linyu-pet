@@ -6,12 +6,15 @@ on:
       release_tag:
         description: "目标 Release tag"
         required: true
-        default: "v0.3.7"
+        default: "v0.3.8"
   # 该 token 无 workflow scope，无法手动 dispatch；推送本文件即触发一次构建
   push:
     paths:
       - ".github/workflows/build-windows-package.yml"
       - "scripts/build-portable.js"
+      - "scripts/prepare-release.js"
+      - "scripts/build-installer.js"
+      - "installer/setup.nsi"
 
 permissions:
   contents: write
@@ -19,9 +22,9 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     env:
-      RELEASE_TAG: ${{ github.event.inputs.release_tag || 'v0.3.7' }}
+      RELEASE_TAG: ${{ github.event.inputs.release_tag || 'v0.3.8' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -33,32 +36,38 @@ jobs:
       - name: 安装依赖
         run: npm ci
 
+      - name: 安装 NSIS
+        shell: pwsh
+        run: choco install nsis -y --no-progress
+
       - name: 打包 Electron 应用
         run: node scripts/build-portable.js
 
-      - name: 写入使用说明
-        shell: pwsh
-        run: |
-          $lines = @(
-            '凌宇的桌宠 v0.3.7（Windows x64 免安装版）',
-            '========================================',
-            '',
-            '1. 解压整个文件夹到任意位置，双击 yangbiao.exe 运行。',
-            '2. 程序未签名，SmartScreen 提示时点“更多信息 → 仍要运行”。',
-            '3. 右键宠物可聊天 / 看互动图鉴 / 切换功能；托盘可显示隐藏或退出。',
-            '4. 配置与存档在 %APPDATA%\yangbiao，删除程序文件夹即卸载。',
-            '',
-            'AI 聊天为可选功能，需自备 DeepSeek API Key；不填则完全离线，不产生费用。'
-          )
-          $lines -join "`r`n" | Set-Content -Path 'dist-pkg/yangbiao-win32-x64/README-FIRST.txt' -Encoding UTF8
+      - name: 补说明文件并体检
+        run: node scripts/prepare-release.js
 
-      - name: 压缩
+      - name: 压缩免安装版
         shell: pwsh
         run: |
           $tag = $env:RELEASE_TAG
+          Copy-Item -Recurse 'dist-pkg/yangbiao-win32-x64' 'dist-pkg/LingyuDesktopPet'
           $zip = "LingyuDesktopPet-$tag-win-x64.zip"
-          Compress-Archive -Path 'dist-pkg/yangbiao-win32-x64' -DestinationPath $zip -CompressionLevel Optimal
+          Compress-Archive -Path 'dist-pkg/LingyuDesktopPet' -DestinationPath $zip -CompressionLevel Optimal
           "生成 $zip，大小 $([math]::Round((Get-Item $zip).Length/1MB,1)) MB"
+
+      - name: 生成安装包
+        run: node scripts/build-installer.js
+
+      - name: 确保 Release 存在
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title "凌宇的桌宠 $tag" --notes "Windows x64 免安装版与安装包。"
+          }
 
       - name: 上传到 Release
         shell: pwsh
@@ -66,4 +75,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:RELEASE_TAG
-          gh release upload $tag "LingyuDesktopPet-$tag-win-x64.zip" --clobber
+          $zip = "LingyuDesktopPet-$tag-win-x64.zip"
+          $setup = "dist-pkg/LingyuDesktopPet-$tag-Setup.exe"
+          gh release upload $tag $zip $setup --clobber
