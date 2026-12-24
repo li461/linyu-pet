@@ -66,7 +66,17 @@ function findElectronZipDir() {
       return SKIP.some((re) => re.test(n));
     },
   });
-  for (const p of out) console.log('打包完成: ' + p);
+const { sealAsar } = require('./seal-anim');
+for (const p of out) {
+  // 先由 electron-packager 打出 app.asar，再把里面的动画 webm 加密封包并删掉明文，
+  // 保证分发的压缩包/安装包里拿不到可直接播放的原始视频
+  const asarPath = path.join(p, 'resources', 'app.asar');
+  if (fs.existsSync(asarPath)) {
+    const n = await sealAsar(asarPath);
+    console.log('动画加密封包: ' + n + ' 个 -> ' + asarPath);
+  }
+  console.log('打包完成: ' + p);
+}
 })().catch((e) => {
   console.error(e && e.stack ? e.stack : e);
   process.exit(1);

@@ -10,6 +10,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const asar = require('@electron/asar');
+const animVault = require('../app/anim-vault');
 
 const ROOT = path.resolve(__dirname, '..');
 const SRC = path.join(ROOT, 'dist-pkg', 'yangbiao-win32-x64');
@@ -69,8 +70,23 @@ if (prproj.length) fail('asar 内仍有用户 PR 素材: ' + prproj.join(', '));
 const stash = list.filter((x) => /state\.json$|\.jsonc\.bak/i.test(x));
 if (stash.length) fail('asar 内混进了用户存档: ' + stash.join(', '));
 
-const webm = list.filter((x) => /\.webm$/i.test(x));
-if (webm.length !== 31) fail('asar 内 webm 数量异常: ' + webm.length);
+const plainWebm = list.filter((x) => /\.webm$/i.test(x));
+if (plainWebm.length) fail('asar 内仍有明文 webm（未加密封包）: ' + plainWebm.join(', '));
+
+const sealed = list.filter((x) => /\.webm\.enc$/i.test(x));
+if (sealed.length !== 31) fail('asar 内加密动画数量异常: ' + sealed.length);
+
+// 体检：随便抽一段 .enc 解密，确认密钥/格式能对上、解出来是合法 WebM（EBML 头 1A 45 DF A3）
+let sample = null;
+try {
+  const samplePath = sealed[0].replace(/^[\\/]+/, '').replace(/\//g, '\\');
+  sample = animVault.decryptBuffer(asar.extractFile(ASAR, samplePath));
+} catch (e) {
+  fail('加密动画解密体检失败: ' + (e && e.message ? e.message : e));
+}
+if (sample.length < 4 || sample[0] !== 0x1a || sample[1] !== 0x45 || sample[2] !== 0xdf || sample[3] !== 0xa3) {
+  fail('解密后的动画不是合法 WebM');
+}
 
 const inPkg = JSON.parse(asar.extractFile(ASAR, 'package.json').toString('utf8'));
 if (inPkg.version !== pkg.version) fail(`asar 内版本 ${inPkg.version} 与 package.json ${pkg.version} 不一致`);
@@ -88,5 +104,5 @@ function sizeOf(dir) {
 }
 
 console.log('✅ 分发目录就绪: ' + SRC);
-console.log('   版本=' + inPkg.version + '  asar 条目=' + list.length + '  webm=' + webm.length);
+console.log('   版本=' + inPkg.version + '  asar 条目=' + list.length + '  加密webm=' + sealed.length + '（无明文）');
 console.log('   体积=' + (sizeOf(SRC) / 1048576).toFixed(1) + ' MB');

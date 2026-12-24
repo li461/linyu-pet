@@ -39,6 +39,8 @@ const NO_RESTART = args.has('--no-restart');
 const SYNC_CONFIG = args.has('--sync-config');
 
 const { parseJsonc } = require('../app/jsonc');
+const animVault = require('../app/anim-vault');
+const { sealTree } = require('./seal-anim');
 const asar = require('@electron/asar');
 
 function md5(buf) {
@@ -123,15 +125,26 @@ if (CHECK_ONLY) {
   if (fs.existsSync(ASAR)) {
     asar.uncacheAll();
     let diff = 0;
+    const plainLeak = asar.listPackage(ASAR).filter((x) => /\.webm$/i.test(x));
+    if (plainLeak.length) {
+      console.log('  ❌ 包内仍有明文 webm: ' + plainLeak.length + ' 个（未加密封包）');
+      diff += plainLeak.length;
+    }
     for (const rel of listWebms(ROOT)) {
       const relWin = rel.replace(/\//g, '\\');
-      let inPkg;
-      try { inPkg = asar.extractFile(ASAR, relWin); } catch { inPkg = null; }
-      if (!inPkg || md5(inPkg) !== md5(fs.readFileSync(path.join(ROOT, rel)))) {
-        console.log('  ❌ 包内与源码不一致: ' + rel); diff++;
+      let plain = null;
+      try {
+        const enc = asar.extractFile(ASAR, relWin + '.enc');
+        plain = animVault.decryptBuffer(enc);
+      } catch {
+        plain = null;
+      }
+      if (!plain || md5(plain) !== md5(fs.readFileSync(path.join(ROOT, rel)))) {
+        console.log('  ❌ 包内(加密)与源码不一致: ' + rel);
+        diff++;
       }
     }
-    console.log('  app.asar 与源码比对: ' + (diff ? diff + ' 个不一致' : '全部一致 ✓'));
+    console.log('  app.asar 加密动画与源码比对: ' + (diff ? diff + ' 个不一致' : '全部一致 ✓'));
   }
   process.exit(bad ? 1 : 0);
 }
@@ -167,7 +180,8 @@ fs.copyFileSync(path.join(ROOT, 'package.json'), path.join(STAGE, 'package.json'
 if (fs.existsSync(path.join(ROOT, '.gitignore'))) {
   fs.copyFileSync(path.join(ROOT, '.gitignore'), path.join(STAGE, '.gitignore'));
 }
-console.log('  暂存完成（' + listWebms(STAGE).length + ' 个 webm）');
+console.log('  暂存完成（' + listWebms(STAGE).length + ' 个 webm 已加密封包为 .enc）');
+const sealedCount = sealTree(STAGE);
 
 // 运行中的 Electron 会锁住 app.asar；Windows 下 rename 替换会 EPERM。
 // 所以先关掉桌宠释放文件锁，再让 asar 直接覆盖写入目标路径。
@@ -190,13 +204,27 @@ if (r.status !== 0) {
 asar.uncacheAll();
 console.log('  ' + (fs.statSync(ASAR).size / 1024 / 1024).toFixed(1) + ' MB');
 
-console.log('--- 校验包内动画与源码一致 ---');
+console.log('--- 校验包内加密动画与源码一致 ---');
 let diff = 0;
 const webms = listWebms(ROOT);
+const plainLeak = asar.listPackage(ASAR).filter((x) => /\.webm$/i.test(x));
+if (plainLeak.length) {
+  console.log('  ❌ 包内出现明文 webm: ' + plainLeak.length + ' 个');
+  diff += plainLeak.length;
+}
+if (sealedCount !== webms.length) {
+  console.log('  ❌ 暂存加密数量不符: ' + sealedCount + ' / ' + webms.length);
+  diff++;
+}
 for (const rel of webms) {
-  let inPkg;
-  try { inPkg = asar.extractFile(ASAR, rel.replace(/\//g, '\\')); } catch { inPkg = null; }
-  if (!inPkg || md5(inPkg) !== md5(fs.readFileSync(path.join(ROOT, rel)))) {
+  let plain = null;
+  try {
+    const enc = asar.extractFile(ASAR, rel.replace(/\//g, '\\') + '.enc');
+    plain = animVault.decryptBuffer(enc);
+  } catch {
+    plain = null;
+  }
+  if (!plain || md5(plain) !== md5(fs.readFileSync(path.join(ROOT, rel)))) {
     console.log('  ❌ 不一致: ' + rel); diff++;
   }
 }

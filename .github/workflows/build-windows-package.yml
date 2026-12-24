@@ -14,6 +14,10 @@ on:
       - "scripts/build-portable.js"
       - "scripts/prepare-release.js"
       - "scripts/build-installer.js"
+      - "scripts/seal-anim.js"
+      - "scripts/deploy-anim.js"
+      - "app/anim-vault.js"
+      - "app/host.js"
       - "installer/setup.nsi"
 
 permissions:

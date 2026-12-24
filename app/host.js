@@ -28,6 +28,8 @@ const { parseJsonc } = require('./jsonc');
 const { describeError } = require('./llm-chat');
 const { cardSummary } = require('./character-cards');
 const { nextResetAt } = require('./chat-budget');
+// 打包版动画素材是加密的 *.webm.enc：只在内存解密后经本地 HTTP 回放，不落盘
+const animVault = require('./anim-vault');
 
 /** 路由前缀（renderer 的 BASE 常量写死了它，改这里必须同步改 app/helper/constants.js） */
 const ROUTE_PREFIX = '/yangbiao-7340';
@@ -177,6 +179,8 @@ class PetHost {
     this.config = null;
     /** 素材根 → assets 下的子目录（loadConfig 填充；缺省全部回落 animation） */
     this.assetDirs = { main: 'animation' };
+    /** 已解密的动画缓冲缓存（LRU 最近 4 段 / 最多 16MB），避免每段 Range 请求重复解密 */
+    this.animCache = new Map();
     this.whisperTimer = null;
     this.whisperLast = '';
     /** 每只宠物各自记住上一句，避免"跨角色去重"把不同台词池搅在一起 */
@@ -891,10 +895,18 @@ class PetHost {
     const safe = path.basename(name);
     const file = path.join(dir, safe);
     const ext = path.extname(safe).toLowerCase();
-    if (!MIME[ext]) return this.send(res, 403, { error: `unsupported type: ${ext}` });
+    const type = MIME[ext];
+    if (!type) return this.send(res, 403, { error: `unsupported type: ${ext}` });
     fs.stat(file, (error, stat) => {
-      if (error || !stat.isFile()) return this.send(res, 404, { error: `missing asset: ${safe}` });
-      const type = MIME[ext];
+      if (error || !stat.isFile()) {
+        // 打包版里明文 webm 已被加密封包（scripts/seal-anim.js），只剩同名的 .webm.enc
+        const enc = file + '.enc';
+        fs.stat(enc, (encErr, encStat) => {
+          if (!encErr && encStat.isFile()) return this.sendSealed(req, res, enc, type);
+          return this.send(res, 404, { error: `missing asset: ${safe}` });
+        });
+        return;
+      }
       const range = req.headers.range;
       if (range) {
         const m = /^bytes=(\d*)-(\d*)$/.exec(String(range));
@@ -922,6 +934,72 @@ class PetHost {
       });
       fs.createReadStream(file).pipe(res);
     });
+  }
+
+  /**
+   * 发送加密动画：在内存中解密成 video/webm，支持 Range。
+   * 响应标记 no-store，避免 Chromium 把解密后的明文写进磁盘缓存。
+   * @param {import('node:http').IncomingMessage} req
+   * @param {import('node:http').ServerResponse} res
+   * @param {string} file .webm.enc 路径
+   * @param {string} type MIME
+   */
+  sendSealed(req, res, file, type) {
+    let plain = this.animCache.get(file);
+    if (plain) {
+      // 命中后挪到队尾（LRU）
+      this.animCache.delete(file);
+      this.animCache.set(file, plain);
+    } else {
+      let blob;
+      try {
+        blob = fs.readFileSync(file);
+      } catch {
+        return this.send(res, 404, { error: `missing asset: ${path.basename(file)}` });
+      }
+      try {
+        plain = animVault.decryptBuffer(blob);
+      } catch (error) {
+        this.log('[host] 动画解密失败 ' + path.basename(file) + '：' + (error && error.message ? error.message : error));
+        return this.send(res, 500, { error: 'asset decrypt failed' });
+      }
+      this.animCache.set(file, plain);
+      // 只留最近 4 段 / 最多 16MB 明文在内存里，避免 31 段约 30MB 常驻
+      let bytes = 0;
+      for (const buf of this.animCache.values()) bytes += buf.length;
+      while (this.animCache.size > 4 || bytes > 16 * 1024 * 1024) {
+        const oldest = this.animCache.keys().next().value;
+        bytes -= this.animCache.get(oldest).length;
+        this.animCache.delete(oldest);
+      }
+    }
+    const size = plain.length;
+    const range = req.headers.range;
+    if (range) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(String(range));
+      if (m) {
+        let start = m[1] === '' ? size - Number(m[2]) : Number(m[1]);
+        let end = m[1] !== '' && m[2] !== '' ? Number(m[2]) : size - 1;
+        start = Math.max(0, Math.min(start, size - 1));
+        end = Math.max(start, Math.min(end, size - 1));
+        res.writeHead(206, {
+          'content-type': type,
+          'content-length': end - start + 1,
+          'content-range': `bytes ${start}-${end}/${size}`,
+          'accept-ranges': 'bytes',
+          'cache-control': 'no-store',
+        });
+        res.end(plain.subarray(start, end + 1));
+        return;
+      }
+    }
+    res.writeHead(200, {
+      'content-type': type,
+      'content-length': size,
+      'accept-ranges': 'bytes',
+      'cache-control': 'no-store',
+    });
+    res.end(plain);
   }
 
   /**
